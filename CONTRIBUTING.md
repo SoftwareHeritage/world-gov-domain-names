@@ -87,7 +87,7 @@ abingdon.gov.uk,local
 ### `excluded.csv` for the domains you reject
 
 One row per domain, as `domain,reason`, for what is not a public
-body at all (a company, a private university, a typo, etc.):
+body at all (a company, a privately run university, a typo, etc.):
 
 ```csv
 domain,reason
