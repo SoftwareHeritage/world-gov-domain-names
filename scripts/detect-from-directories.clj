@@ -387,16 +387,17 @@
   "The items, (items-of answer), of the JSON pages of url from page
   start on, until an empty page or the last one when (count-of answer)
   tells. nil when a page could not be fetched or read: a missing page
-  must not pass for the last one."
+  must not pass for the last one; nil too when a page repeats the one
+  before, as an API that ignores the page number would never end."
   [url query-params start items-of count-of]
-  (loop [page start acc []]
+  (loop [page start acc [] before nil]
     (when-let [answer (http-get-json url {:query-params (assoc query-params "page" (str page))})]
       (let [items (items-of answer)
-            acc   (into acc items)
             n     (count-of answer)]
-        (if (or (empty? items) (and n (>= page n)))
-          (seq acc)
-          (recur (inc page) acc))))))
+        (cond
+          (and (seq items) (= items before))        (err "ERR: " url " repeats page " page)
+          (or (empty? items) (and n (>= page n)))   (seq (into acc items))
+          :else                                     (recur (inc page) (into acc items) items))))))
 
 (defn- directory-fetch-json-pages
   "[[name website] …] of a paginated JSON API (a 'page' query parameter
@@ -434,12 +435,12 @@
     (let [exempt (filter #(= "exempt" (get-in % [:details :govuk_status])) orgs)]
       (err "  " (count exempt) " exempt organisations; fetching their external URLs (one call each)")
       (doall
-       (for [{:keys [title format details]} exempt
+       (for [{:keys [title details] fmt :format} exempt
              :let [url (get-in (http-get-json (str content-url (:slug details)))
                                [:details :organisation_govuk_status :url])
                    _ (Thread/sleep 200)]
              :when (seq (str url))]
-         [(str title (when (seq (str format)) (str " (" format ")"))) url])))))
+         [(str title (when (seq (str fmt)) (str " (" fmt ")"))) url])))))
 
 (defn- html-text
   "The text of an HTML fragment: tags dropped, &amp; and &nbsp;

@@ -78,9 +78,10 @@
 
 (defn cmd-indegree
   "Write countries/<c>/sources/linkgraph/indegree.csv
-  (hostname,indegree,indegree_tech) for the crawled countries of args,
-  (a country_dir or an ISO3 code), all by default: editorial links and forms count in indegree,
-  scripts, stylesheets and media in indegree_tech. 1 on an unknown
+  (hostname,indegree,indegree_tech) for the crawled countries of args
+  (country_dirs or ISO3 codes), all by default: editorial links and
+  forms count in indegree, scripts, stylesheets and media in
+  indegree_tech. 1 on an unknown
   country (before any download) or when the crawl data is
   unavailable."
   [args]

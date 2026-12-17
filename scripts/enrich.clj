@@ -278,7 +278,7 @@
   (let [bindings    (or (sparql (wikidata-query qid country-qid strictness))
                         (when (= strictness :strict)
                           (sparql (wikidata-query qid country-qid :light))))
-        territorial (if territories (territorial-orgs! qid country-qid) #{})]
+        territorial (and bindings (if territories (territorial-orgs! qid country-qid) #{}))]
     (if (and bindings territorial)
       (wikidata-bindings->rows type bindings ctx territorial)
       (err "  [" country-qid " " type "] query failed"))))
@@ -882,5 +882,5 @@
         results (bounded-pmap (count sources) run sources)]
     (doseq [[source log code] results]
       (println (str "--- " source (if (= 1 code) " ✗ failed" " ✓ OK") " ---"))
-      (run! println (take-last 10 (str/split-lines (str log)))))
+      (run! println (take-last 10 (remove str/blank? (str/split-lines (str log))))))
     (if (some #{1} (concat built (map peek results))) 1 0)))

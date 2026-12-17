@@ -255,8 +255,8 @@
         pages  (some-> (wayback-get (assoc params "showNumPages" "true")) str/trim parse-long)]
     (loop [page 0 hosts #{}]
       (let [found (when (and pages (< page pages))
-                    (wayback-hosts root (parse-json (wayback-get (assoc params "output" "json" "fl" "original"
-                                                                        "page" (str page))))))
+                    (->> (assoc params "output" "json" "fl" "original" "page" (str page))
+                         wayback-get parse-json (wayback-hosts root)))
             hosts (into hosts found)]
         (when (and pages (or (nil? found) (zero? (mod (inc page) 10)))) (add-hosts! file hosts))
         (cond
@@ -327,13 +327,15 @@
 
 (defn- probe-hosts!
   "Run the probes of kinds on the hosts due for them
-  (probes/due-hosts) and store the results in data/.db. Few at a time:
-  the hosts of a file share their name servers, which fail under load."
+  (probes/due-hosts) and store the results in data/.db; silent when no
+  host is due. Few at a time: the hosts of a file share their name
+  servers, which fail under load."
   [label hosts & kinds]
   (doseq [kind kinds
           :let [[idx lookup what success] (probe-kinds kind)
                 found (into {} (bounded-pmap (env-int "PARALLEL" 6) (juxt identity lookup)
-                                             ((probes-fn 'due-hosts) idx hosts)))]]
+                                             ((probes-fn 'due-hosts) idx hosts)))]
+          :when (seq found)]
     ((probes-fn 'save!) idx found)
     (println (str "[" label "] " what ": " (count found) " probed, "
                   (count (filter #(re-matches success %) (vals found))) " with an answer"))))
