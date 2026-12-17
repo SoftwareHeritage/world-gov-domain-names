@@ -12,7 +12,7 @@
   values due again. From a REPL: (d/q '[:find ?n :where [?e :host/name
   ?n] [?e :host/http-status \"200\"]] (d/db (d/get-conn \"data/.db\")))."
   (:require [pod.huahaiy.datalevin :as d]
-            [common :refer [env-int]]
+            [common :refer [env-int force?]]
             [clojure.string :as str]))
 
 (def db-dir "data/.db")
@@ -77,17 +77,16 @@
   []
   (:values (probes-state)))
 
-(defn probes-of
-  "{host [http_status mx]} of hosts, [\"\" \"\"] for a host not probed yet."
-  [hosts]
-  (let [all (all-probes)]
-    (into {} (for [h hosts] [h (get all h ["" ""])]))))
-
-(defn stale?
-  "True when probe idx (0 = HTTPS status, 1 = MX) of host is older than
-  MAX_AGE days, or undated."
-  [host idx]
-  (due? (get-in (probes-state) [:at host idx])))
+(defn due-hosts
+  "The hosts whose probe idx (0 = HTTPS status, 1 = MX) is missing, a
+  dig error (a passing DNS failure, most often) or, with MAX_AGE,
+  stale; every host with FORCE=1."
+  [idx hosts]
+  (let [{:keys [values at]} (probes-state)]
+    (filter #(or force?
+                 (contains? #{nil "" "dig error"} (get-in values [% idx]))
+                 (due? (get-in at [% idx])))
+            (distinct hosts))))
 
 (defn save!
   "Store probe idx (0 = HTTPS status, 1 = MX) of a {host value} map,

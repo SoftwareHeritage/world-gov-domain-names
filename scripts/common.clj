@@ -36,19 +36,17 @@
   one ending with /file when file is given (a list of URLs); nil, with
   an error, when there is none."
   [id & [file]]
-  (let [entry (when (fs/exists? sources-yaml)
-                (first (for [[_ sections] (yaml/parse-string (slurp sources-yaml) :keywords false)
-                             [_ entries] sections
-                             entry entries
-                             :when (= id (get entry "id"))]
-                         entry)))
-        urls  (let [v (get entry "data")] (if (sequential? v) v [v]))
-        url   (first (filter #(and (seq (str %))
-                                   (or (nil? file) (str/ends-with? % (str "/" file))))
-                             urls))]
-    (or url
-        (err "ERR: no 'data:' URL" (when file (str " for " file))
-             " under id '" id "' in " sources-yaml " (set SOPC_DIR)"))))
+  (or (when (fs/exists? sources-yaml)
+        (first (for [[_ sections] (yaml/parse-string (slurp sources-yaml) :keywords false)
+                     [_ entries] sections
+                     entry entries
+                     :when (= id (get entry "id"))
+                     url (flatten [(get entry "data")])
+                     :when (and (seq (str url))
+                                (or (nil? file) (str/ends-with? url (str "/" file))))]
+                 url)))
+      (err "ERR: no 'data:' URL" (when file (str " for " file))
+           " under id '" id "' in " sources-yaml " (set SOPC_DIR)")))
 
 (defn single-line
   "Collapse a (possibly multi-line) string to a single trimmed line."
@@ -56,28 +54,15 @@
   (-> (str s) (str/replace #"\s+" " ") str/trim))
 
 (defn parse-json
-  "Parse a JSON string (keys as keywords with keywords?); nil when s is
-  nil or no valid JSON: a WAF page or a truncated answer served with a
-  200 must read as a failed fetch, not throw. Top-level arrays are
-  realised here, as cheshire parses them lazily."
-  ([s] (parse-json s false))
-  ([s keywords?]
-   (when s
-     (try (let [v (json/parse-string s keywords?)]
-            (if (sequential? v) (vec v) v))
-          (catch Exception _ nil)))))
-
-(defn read-csv-file
-  "Read a CSV with header as a vector of {col-name value} maps, column
-  names kept as strings. nil when the file is absent."
-  [path]
-  (when (fs/exists? path)
-    (with-open [r (io/reader (str path))]
-      (let [rows (doall (csv/read-csv r))]
-        (when (seq rows)
-          (let [headers (first rows)]
-            (vec (for [row (rest rows)]
-                   (zipmap headers row)))))))))
+  "Parse a JSON string, keys as keywords; nil when s is nil or no valid
+  JSON: a WAF page or a truncated answer served with a 200 must read as
+  a failed fetch, not throw. Top-level arrays are realised here, as
+  cheshire parses them lazily."
+  [s]
+  (when s
+    (try (let [v (json/parse-string s true)]
+           (if (sequential? v) (vec v) v))
+         (catch Exception _ nil))))
 
 (defn read-csv-raw
   "Read a CSV as a seq of vectors, header included. nil when the file is absent."
@@ -85,6 +70,13 @@
   (when (fs/exists? path)
     (with-open [r (io/reader (str path))]
       (doall (csv/read-csv r)))))
+
+(defn read-csv-file
+  "Read a CSV with header as a vector of {col-name value} maps, column
+  names kept as strings. nil when the file is absent or empty."
+  [path]
+  (when-let [[header & rows] (read-csv-raw path)]
+    (mapv #(zipmap header %) rows)))
 
 (defn write-csv-file
   "Write header and rows to path, through a sibling temp file moved into
@@ -96,8 +88,6 @@
     (with-open [w (io/writer tmp)]
       (csv/write-csv w (cons header rows)))
     (fs/move tmp (str path) {:replace-existing true :atomic-move true})))
-
-(defn ensure-dir [path] (fs/create-dirs path) path)
 
 (defn country-src
   "Return the path of countries/<c>/sources/<source>, or of file under it
@@ -285,47 +275,37 @@
                      (for [r (registries country-dir)] [r (read-registered country-dir r)])
                      (read-excluded country-dir)))
 
-(defn- compile-confirmed-rows
-  "[country domain level source subtree?] of every country. Throws
-  ex-info on the first contradiction in the decision files."
-  []
-  (vec (for [c (country-dirs)
-             [d level source subtree?] (try (confirmed-country c)
-                                        (catch clojure.lang.ExceptionInfo e
-                                          (throw (ex-info (str c ": " (ex-message e))
-                                                          (assoc (ex-data e) :country c)))))]
-         [c d level source subtree?])))
-
-;; Each cache holds a delay: a first deref from two threads at once (a
-;; bounded-pmap over countries) still compiles once, with no lock.
-(def ^:private confirmed-cache (atom (delay (compile-confirmed-rows))))
+(def ^:private confirmed-cache
+  (delay
+    (vec (for [c (country-dirs)
+               [d level source subtree?] (try (confirmed-country c)
+                                          (catch clojure.lang.ExceptionInfo e
+                                            (throw (ex-info (str c ": " (ex-message e))
+                                                            (assoc (ex-data e) :country c)))))]
+           [c d level source subtree?]))))
 
 (defn confirmed-rows
-  "Return the confirmed domains of every country as a vector of [country
-  domain level source subtree?], compiled once per run and cached
-  (write-registered! drops the cache). Throws ex-info on the first
-  contradiction in the decision files."
+  "The confirmed domains of every country as a vector of [country
+  domain level source subtree?], compiled once per run. Throws ex-info
+  on the first contradiction in the decision files."
   []
-  @@confirmed-cache)
+  @confirmed-cache)
 
-(defn- compile-decided-domains []
-  (-> #{}
-      (into (for [c (country-dirs), [d] (read-curated c)] d))
-      (into (for [c (country-dirs), r (registries c), [d] (read-registered c r)] d))))
-
-(def ^:private decided-domains-cache (atom (delay (compile-decided-domains))))
-
-(defn- drop-confirmed-cache! []
-  (reset! confirmed-cache (delay (compile-confirmed-rows)))
-  (reset! decided-domains-cache (delay (compile-decided-domains))))
+(def decided-domains
+  "The domains of the curated and registered rows of every country, read
+  as they are: unlike confirmed-rows, an unfinished curated row (no
+  level yet) counts and stops nothing. What propose and todo leave out."
+  (delay
+    (set (for [c    (country-dirs)
+               rows (cons (read-curated c) (map #(read-registered c %) (registries c)))
+               [d]  rows]
+           d))))
 
 (defn write-registered!
   "Write the [domain level] rows to countries/<c>/sources/<registry>/registered.csv,
-  sorted by domain, and drop the confirmed cache."
+  sorted by domain."
   [country-dir registry rows]
-  (write-csv-file (registered-file country-dir registry) ["domain" "level"]
-                  (sort-by first (for [[d level] rows] [d level])))
-  (drop-confirmed-cache!))
+  (write-csv-file (registered-file country-dir registry) ["domain" "level"] (sort-by first rows)))
 
 (defn normalize-name
   "Lowercase s and strip everything but [a-z0-9], to match country names
@@ -338,18 +318,21 @@
   [country-dir]
   (normalize-name (second (str/split country-dir #"_" 2))))
 
-(defn extract-host
-  "https://www.example.com/path -> example.com: the host of a URL, www.
-  and port stripped, cut at the path, the query or the fragment. nil on
-  blank input."
+(defn strip-url
+  "The host part of a URL or hostname, lowercased: scheme, path, query,
+  fragment, port and trailing dot stripped; nil on blank input."
   [url]
-  (when (and url (not (str/blank? url)))
-    (-> url
-        str/lower-case
+  (when-not (str/blank? url)
+    (-> (str/trim (str/lower-case url))
         (str/replace #"^https?://" "")
-        (str/replace #"^www\." "")
         (str/replace #"[/?#].*$" "")
-        (str/replace #":\d+$" ""))))
+        (str/replace #":\d+$" "")
+        (str/replace #"\.$" ""))))
+
+(defn extract-host
+  "https://www.example.com/path -> example.com: strip-url, www. aside."
+  [url]
+  (some-> (strip-url url) (str/replace #"^www\." "")))
 
 (def psl-file
   "The Public Suffix List (https://publicsuffix.org/list/, MPL 2.0),
@@ -375,37 +358,33 @@
             {:rules #{} :wildcards #{} :exceptions #{}}
             (str/split-lines (slurp psl-file)))))
 
-(defn public-suffix
-  "The public suffix of host per psl-file: the longest matching rule,
-  an exception rule naming the suffix's parent, a wildcard one more
-  label; the last label when no rule matches (the PSL default rule)."
+(defn host-suffixes
+  "Return host and every parent domain of it:
+  culture.gouv.fr -> (culture.gouv.fr gouv.fr fr)."
   [host]
-  (let [{:keys [rules wildcards exceptions]} @public-suffix-rules
-        labels (str/split host #"\.")
-        n      (count labels)
-        tail   #(str/join "." (subvec labels %))]
-    (or (some (fn [i]
-                (let [cand (tail i)]
-                  (cond
-                    (exceptions cand)                          (tail (inc i))
-                    (or (rules cand)
-                        (and (< (inc i) n) (wildcards (tail (inc i))))) cand)))
-              (range n))
-        (peek labels))))
+  (let [parts (str/split host #"\.")]
+    (map #(str/join "." (drop % parts)) (range (count parts)))))
+
+(defn host-covered?
+  "True when host is one of the known domains (a set) or sits under one."
+  [host known]
+  (boolean (some known (host-suffixes host))))
 
 (defn parent-domain
   "The registrable domain of host per the Public Suffix List: its
   public suffix plus one label (foo.bar.fr -> bar.fr, a.comune.trento.it
-  -> comune.trento.it, x.github.io -> x.github.io). A public suffix is
-  its own parent (gov.uk, gouv.fr); nil on a single label."
+  -> comune.trento.it, x.github.io -> x.github.io). The suffix is the
+  longest matching rule (an exception rule naming a registrable domain,
+  a wildcard taking one more label), else the last label. A public
+  suffix is its own parent (gov.uk, gouv.fr); nil on a single label."
   [host]
-  (let [labels (str/split host #"\.")]
-    (when (>= (count labels) 2)
-      (let [suffix (public-suffix host)
-            k      (count (str/split suffix #"\."))]
-        (if (>= k (count labels))
-          host
-          (str/join "." (take-last (inc k) labels)))))))
+  (let [{:keys [rules wildcards exceptions]} @public-suffix-rules]
+    (when (str/includes? host ".")
+      (loop [below host, [cand up :as suffixes] (host-suffixes host)]
+        (cond
+          (exceptions cand)                           cand
+          (or (rules cand) (wildcards up) (nil? up))  below
+          :else                                       (recur cand (rest suffixes)))))))
 
 (def slug->country-dir
   "{normalised country name -> country_dir}, e.g. \"france\" -> FRA_france."
@@ -482,23 +461,26 @@
        (if (some #{:fail} results) 1 0))
      1)))
 
-(defn build-un-status-map
-  "Read data/world-governments.csv and return {country_dir un_status},
-  matching countries by normalised name."
-  []
-  (let [master (or (read-csv-file "data/world-governments.csv") [])
-        slug->status
-        (into {}
-              (for [row master
-                    :let [slug (normalize-name (get row "Country"))
-                          status (str/trim (or (get row "un_status") "member"))]
-                    :when (not (str/blank? slug))]
-                [slug status]))]
-    (into {}
-          (for [c (country-dirs)
-                :let [s (get slug->status (country-slug c))]
-                :when s]
-            [c s]))))
+(def governments
+  "{country_dir row} of data/world-governments.csv, matched by
+  normalised country name."
+  (delay (into {} (for [row (read-csv-file "data/world-governments.csv")
+                        :let [c (@slug->country-dir (normalize-name (get row "Country")))]
+                        :when c]
+                    [c row]))))
+
+(defn government-field
+  "One column of a country's row in data/world-governments.csv, nil when blank."
+  [country-dir column]
+  (not-empty (get-in @governments [country-dir column])))
+
+(defn subdivisions-file [country-dir]
+  (country-src country-dir "wikidata" "subdivisions_level1.csv"))
+
+(defn read-subdivisions
+  "The [qid label] rows of a country's first-level subdivisions; empty
+  when the file is absent."
+  [country-dir] (rest (read-csv-raw (subdivisions-file country-dir))))
 
 (defn mapping-rows
   "Read a country_dir -> source id file (data/<source>_<id>.csv) as
@@ -607,10 +589,10 @@
 (defn http-get
   "GET url with the JVM client and return the body string on a 2xx, nil
   otherwise; retries per http-outcome. Options: :timeout (seconds, default
-  30), :retries (default 3), :query-params, :accept, :client (default
-  http-client, which never follows redirects)."
+  30), :retries (default 3), :query-params, :accept. Redirects are not
+  followed."
   ([url] (http-get url {}))
-  ([url {:keys [timeout retries query-params accept client]
+  ([url {:keys [timeout retries query-params accept]
          :or {timeout 30 retries 3 accept "*/*"}}]
    (with-retries retries
      (fn []
@@ -618,12 +600,18 @@
        ;; client still rebuilds the URI, decoding a literal %25 into % and
        ;; throwing "Malformed escape pair" -- every crt.sh fetch failed.
        (let [resp (http/get url
-                            (cond-> {:client (or client http-client)
+                            (cond-> {:client http-client
                                      :headers {"User-Agent" ua "Accept" accept}
                                      :throw false
                                      :timeout (* timeout 1000)}
                               (seq query-params) (assoc :query-params query-params)))]
          [(:status resp) (:body resp)])))))
+
+(defn http-get-json
+  "http-get with parse-json on the body: nil on a failed fetch or an
+  unreadable answer."
+  ([url] (http-get-json url {}))
+  ([url opts] (parse-json (http-get url (merge {:accept "application/json"} opts)))))
 
 (defn curl-download!
   "Download url into path with curl (-sfL: fail on an HTTP error, follow
@@ -656,21 +644,6 @@
             code (when (and (zero? exit) i) (parse-long (subs out (inc i))))]
         [code (when i (subs out 0 i))]))))
 
-(defn truncate [s n]
-  (if (> (count s) n) (str (subs s 0 (- n 3)) "...") s))
-
-(defn parallel
-  "Return the PARALLEL env var as an integer, default-n when unset."
-  [default-n] (env-int "PARALLEL" default-n))
-
-
-(defn decided-domains
-  "The domains of the curated and registered rows of every country, read
-  as they are: unlike confirmed-rows, an unfinished curated row (no
-  level yet) counts and stops nothing. What propose and todo leave out."
-  []
-  @@decided-domains-cache)
-
 (defn harvest-roots
   "Return the confirmed domains of a country whose level is in
   harvest-levels: the roots of the subtrees to harvest and probe."
@@ -689,17 +662,3 @@
         (str "(?iu)\\b(?:"
              (str/join "|" (map #(java.util.regex.Pattern/quote %) labels))
              ")\\b")))))
-
-(defn host-suffixes
-  "Return host and every parent domain of it:
-  culture.gouv.fr -> (culture.gouv.fr gouv.fr fr)."
-  [host]
-  (let [parts (str/split host #"\.")]
-    (map #(str/join "." (drop % parts)) (range (count parts)))))
-
-(defn host-covered?
-  "True when host is one of the known domains or sits under one of them;
-  known may be a set or any collection."
-  [host known]
-  (let [known (if (set? known) known (set known))]
-    (boolean (some known (host-suffixes host)))))

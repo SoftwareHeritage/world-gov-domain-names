@@ -6,9 +6,7 @@
   country_dir to the ids of three of them. pipeline.clj dispatches."
   (:require [common :refer :all]
             [babashka.fs :as fs]
-            [cheshire.core :as json]
             [clj-yaml.core :as yaml]
-            [clojure.java.io :as io]
             [clojure.string :as str]))
 
 ;; Per-source concurrency limits. Each thread fires HTTP requests against
@@ -20,22 +18,60 @@
 (def conc-un-desa  (env-int "CONC_UN_DESA"  4))
 
 ;; ===========================================================================
+;;  Helpers: what every source does around its own fetch
+;; ===========================================================================
+
+(defn- gather
+  "(f x) of each x, poured into init; nil, the next ones left alone, at
+  the first f returning nil: a failed query must not pass for an empty
+  answer."
+  [init f xs]
+  (reduce (fn [acc x] (if-let [more (f x)] (into acc more) (reduced nil))) init xs))
+
+(defn- write-source!
+  "Write countries/<c>/sources/<source>/<file>: header, then the rows
+  (fetch) returns, nil when a query failed (the file is then left
+  untouched: :fail). Skip an existing file unless FORCE=1."
+  [country-dir source file header fetch]
+  (let [out (country-src country-dir source file)]
+    (if (skip? out)
+      (println (str "=== " out " : SKIP (use FORCE=1 to refetch)"))
+      (if-let [rows (fetch)]
+        (do (write-csv-file out header rows)
+            (println (str "=== " out " (" (count rows) " rows)")))
+        (do (err "ERR: " country-dir ": a query failed; " out " left untouched")
+            :fail)))))
+
+(defn- update-table!
+  "Set the row of a country in data/sources/<source>.csv to the {column
+  value} (fetch) returns, nil when it failed (:fail). Skip an existing
+  row unless FORCE=1."
+  [source header country-dir fetch]
+  (if (table-row-done? source country-dir)
+    (println (str "=== " country-dir " " source " : SKIP"))
+    (if-let [row (fetch)]
+      (do (upsert-table-row! source header country-dir row)
+          (println (str "=== " country-dir " -> " (source-table source)))
+          (Thread/sleep 1000))
+      (do (err "ERR: " country-dir ": " source " fetch failed or unreadable") :fail))))
+
+;; ===========================================================================
 ;;  Mapping files -- data/<source>_<id>.csv, country_dir -> source id
 ;; ===========================================================================
 
 (defn- build-country-map!
   "Write map-file (country_dir -> source id): the rows of aliases-file,
   which win, then those of (fetch-matches). Skipped once it maps 150+
-  countries, unless FORCE=1. 1 when fetch-matches returns nil (nothing
-  written), else 0."
+  countries, unless FORCE=1. 1, with nothing written, when fetch-matches
+  returns none: a failed fetch, or a page whose layout changed."
   [map-file header aliases-file label fetch-matches]
   (if (and (fs/exists? map-file)
            (not force?)
            (> (dec (count (read-csv-raw map-file))) 150))
     (do (println (str map-file " : SKIP (use FORCE=1 to rebuild)")) 0)
     (do (err "Building country_dir <-> " label " map…")
-        (if-let [matches (fetch-matches)]
-          (let [aliases (rest (or (when aliases-file (read-csv-raw aliases-file)) []))
+        (if-let [matches (seq (fetch-matches))]
+          (let [aliases (when aliases-file (rest (read-csv-raw aliases-file)))
                 dedup   (dedup-by-first (concat aliases matches))]
             (write-csv-file map-file header dedup)
             (println (str "Wrote " map-file " (" (count dedup) " countries mapped)"))
@@ -49,7 +85,33 @@
 
 (def wikidata-endpoint "https://query.wikidata.org/sparql")
 
+(defn- qid-of
+  "http://www.wikidata.org/entity/Q142 -> Q142; nil on nil."
+  [uri]
+  (some-> uri (str/replace #"^.*/" "")))
+
+(defn sparql
+  "The bindings of a Wikidata query, as {variable value} maps; nil when
+  it failed or its answer was truncated. One second apart per thread."
+  [q]
+  (let [bindings (-> (http-get-json wikidata-endpoint
+                                    {:timeout 180
+                                     :accept "application/sparql-results+json"
+                                     :query-params {"query" q}})
+                     :results :bindings)]
+    (Thread/sleep 1000)
+    (when bindings (mapv #(update-vals % :value) bindings))))
+
+(defn- wd-values
+  "wd:Q1 wd:Q2: the items of a SPARQL VALUES clause."
+  [qids]
+  (str/join " " (map #(str "wd:" %) qids)))
+
 (def qid-map-file "data/country_qid.csv")
+
+(def country-qids
+  "{country_dir wikidata_qid} of qid-map-file."
+  (delay (into {} (for [[c _ qid] (rest (read-csv-raw qid-map-file))] [c qid]))))
 
 (defn cmd-build-qid
   "Write data/country_qid.csv (country_dir,iso3,wikidata_qid) from the
@@ -58,24 +120,13 @@
   (build-country-map!
    qid-map-file ["country_dir" "iso3" "wikidata_qid"] nil "Wikidata QID"
    (fn []
-     (let [q "SELECT DISTINCT ?country ?iso3 WHERE { ?country wdt:P31 wd:Q6256 ; wdt:P298 ?iso3 . }"
-           body (http-get wikidata-endpoint
-                          {:timeout 120 :retries 3
-                           :accept "application/sparql-results+json"
-                           :query-params {"query" q}})]
-       ;; no bindings (failed, unreadable or empty answer): nil, so that
-       ;; build-country-map! leaves the file untouched
-       (when-let [bindings (seq (-> (parse-json body true) :results :bindings))]
-         (let [iso3->qid (->> bindings
-                              (map (fn [b]
-                                     [(-> b :iso3 :value)
-                                      (-> b :country :value (str/replace #"^.*/" ""))]))
-                              (into {}))]
-           (for [c (country-dirs)
-                 :let [iso3 (first (str/split c #"_"))
-                       qid (get iso3->qid iso3)]
-                 :when qid]
-             [c iso3 qid])))))))
+     (let [iso3->qid (into {} (map (juxt :iso3 (comp qid-of :country)))
+                           (sparql "SELECT DISTINCT ?country ?iso3 WHERE { ?country wdt:P31 wd:Q6256 ; wdt:P298 ?iso3 . }"))]
+       (for [c (country-dirs)
+             :let [iso3 (first (str/split c #"_"))
+                   qid  (iso3->qid iso3)]
+             :when qid]
+         [c iso3 qid])))))
 
 ;; qid type strictness. :strict excludes entities that ARE territorial units
 ;; (states, municipalities…) -- pure class pollution. Subnational
@@ -101,22 +152,17 @@
    ;; Universities and research institutes: academia-classes below.
 
 (defn wikidata-query [class-qid country-qid strictness]
-  (let [strict-filters
-        (if (= strictness :strict)
-          (str "  FILTER NOT EXISTS { ?org wdt:P31/wdt:P279* wd:Q56061 }\n"
-               "  FILTER NOT EXISTS { ?org wdt:P31/wdt:P279* wd:Q10864048 }\n"
-               "  FILTER NOT EXISTS { ?org wdt:P31/wdt:P279* wd:Q13220204 }\n"
-               "  FILTER NOT EXISTS { ?org wdt:P31/wdt:P279* wd:Q1799794 }\n")
-          "")]
-    (str "SELECT DISTINCT ?org ?orgLabel ?website ?juris WHERE {\n"
-         "  ?org wdt:P31/wdt:P279* wd:" class-qid " ;\n"
-         "       wdt:P17 wd:" country-qid " ;\n"
-         "       wdt:P856 ?website .\n"
-         "  FILTER NOT EXISTS { ?org wdt:P576 ?d }\n"
-         strict-filters
-         "  OPTIONAL { ?org wdt:P1001 ?juris . }\n"
-         "  SERVICE wikibase:label { bd:serviceParam wikibase:language \"en\" }\n"
-         "}")))
+  (str "SELECT DISTINCT ?org ?orgLabel ?website ?juris WHERE {\n"
+       "  ?org wdt:P31/wdt:P279* wd:" class-qid " ;\n"
+       "       wdt:P17 wd:" country-qid " ;\n"
+       "       wdt:P856 ?website .\n"
+       "  FILTER NOT EXISTS { ?org wdt:P576 ?d }\n"
+       (when (= strictness :strict)
+         (str/join (for [q ["Q56061" "Q10864048" "Q13220204" "Q1799794"]]
+                     (str "  FILTER NOT EXISTS { ?org wdt:P31/wdt:P279* wd:" q " }\n"))))
+       "  OPTIONAL { ?org wdt:P1001 ?juris . }\n"
+       "  SERVICE wikibase:label { bd:serviceParam wikibase:language \"en\" }\n"
+       "}"))
 
 (def territorial-roots
   "Wikidata classes of the territorial entities: an org of a subclass of
@@ -142,18 +188,11 @@
 (defn territorial-classes-query
   "Which of cls-qids are subclasses of one of territorial-roots."
   [cls-qids]
-  (let [values #(str/join " " (map (fn [q] (str "wd:" q)) %))]
-    (str "SELECT DISTINCT ?cls WHERE {\n"
-         "  VALUES ?cls { " (values cls-qids) " }\n"
-         "  VALUES ?root { " (values territorial-roots) " }\n"
-         "  ?cls wdt:P279* ?root .\n"
-         "}")))
-
-(defn wikidata-run-query [q]
-  (http-get wikidata-endpoint
-            {:timeout 180 :retries 3
-             :accept "application/sparql-results+json"
-             :query-params {"query" q}}))
+  (str "SELECT DISTINCT ?cls WHERE {\n"
+       "  VALUES ?cls { " (wd-values cls-qids) " }\n"
+       "  VALUES ?root { " (wd-values territorial-roots) " }\n"
+       "  ?cls wdt:P279* ?root .\n"
+       "}"))
 
 (defn juris-level
   "Level of an org from its P1001 jurisdiction QIDs: \"central\" when one
@@ -166,106 +205,40 @@
     (some level1-qids juris-qids)      "central-1"
     :else                              "local"))
 
-(defn wikidata-subdivisions-query [country-qid]
-  (str "SELECT DISTINCT ?sub ?subLabel WHERE {\n"
-       "  wd:" country-qid " wdt:P150 ?sub .\n"
-       "  FILTER NOT EXISTS { ?sub wdt:P576 ?d }\n"     ; skip dissolved ones
-       "  SERVICE wikibase:label { bd:serviceParam wikibase:language \"en\" }\n"
-       "}"))
-
-(defn- wikidata-bindings
-  "The :bindings of a SPARQL JSON body; nil when the body is missing or
-  truncated."
-  [body]
-  (some-> (parse-json body true) :results :bindings))
-
-(defn- qid-pairs
-  "[[qid country_dir]…] of args, each a country_dir (resolved through
-  data/country_qid.csv) or a QID:country_dir pair; every country of the
-  file when args is empty. ERR and nil on a missing file or an unknown
-  country."
-  [args]
-  (let [rows   (read-csv-file qid-map-file)
-        qid-of (into {} (for [row rows] [(get row "country_dir") (get row "wikidata_qid")]))
-        pairs  (if (seq args)
-                 (for [a args :let [[x c] (str/split a #":" 2)]]
-                   (if c [x c] [(get qid-of x) x]))
-                 (for [row rows] [(get row "wikidata_qid") (get row "country_dir")]))
-        unknown (for [[qid c] pairs :when (str/blank? qid)] c)
-        dirs    (set (country-dirs))
-        ;; an explicit pair must still name a QID and a country directory
-        invalid (for [[qid c] pairs
-                      :when (and (not (str/blank? qid))
-                                 (or (not (re-matches #"Q\d+" qid)) (not (dirs c))))]
-                  (str qid ":" c))]
-    (cond
-      (empty? rows) (err "ERR: " qid-map-file " missing. Run 'bb pipeline build-qid' first")
-      (seq unknown) (err "ERR: not in " qid-map-file ": " (str/join ", " unknown)
-                         " (expected a country_dir or QID:country_dir)")
-      (seq invalid) (err "ERR: not a QID:country_dir pair: " (str/join ", " invalid))
-      :else         (vec pairs))))
-
-(defn- run-per-qid
-  "Run (f qid country_dir) over the qid-pairs of args, conc-wikidata at
-  a time. 1 when the pairs could not be resolved or f returned :fail
-  for a country, 0 otherwise."
-  [args f]
-  (if-let [pairs (qid-pairs args)]
-    (if (some #{:fail} (bounded-pmap conc-wikidata (fn [[qid c]] (f qid c)) pairs)) 1 0)
-    1))
-
-(defn subdivisions-file [country-dir]
-  (country-src country-dir "wikidata" "subdivisions_level1.csv"))
+(defn- country-qid
+  "The QID of a country per data/country_qid.csv; nil, with an error,
+  when it has none."
+  [country-dir]
+  (or (@country-qids country-dir)
+      (err "ERR: " country-dir " not in " qid-map-file ". Run 'bb pipeline build-qid' first")))
 
 (defn subdivisions-process!
   "Write sources/wikidata/subdivisions_level1.csv (qid,label): the
-  country's P150 values, dissolved ones excluded. Skip an existing file
-  unless FORCE=1. :ok, :skip or :fail (nothing written)."
-  [country-qid country-dir]
-  (let [out (subdivisions-file country-dir)]
-    (if (skip? out)
-      (do (println (str "=== " country-dir " (" country-qid ") subdivisions : SKIP (use FORCE=1 to refetch)"))
-          :skip)
-      (if-let [bindings (wikidata-bindings (wikidata-run-query (wikidata-subdivisions-query country-qid)))]
-        (let [rows (->> bindings
-                        (keep (fn [b]
-                                (when-let [qid (some-> (get-in b [:sub :value])
-                                                       (str/replace #"^.*/" ""))]
-                                  [qid (get-in b [:subLabel :value] "")])))
-                        distinct
-                        (sort-by first))]
-          (write-csv-file out ["qid" "label"] rows)
-          (println (str "=== " country-dir " (" country-qid ") subdivisions -> " out
-                        " (" (count rows) " first-level entities)"))
-          (Thread/sleep 1000)
-          :ok)
-        (do (err "ERR: " country-dir ": subdivisions query failed; " out " left untouched")
-            :fail)))))
+  country's P150 values, dissolved ones excluded (write-source!)."
+  [country-dir]
+  (write-source!
+   country-dir "wikidata" "subdivisions_level1.csv" ["qid" "label"]
+   (fn []
+     (when-let [bindings (some->> (country-qid country-dir)
+                                  (format "SELECT DISTINCT ?sub ?subLabel WHERE {
+  wd:%s wdt:P150 ?sub .
+  FILTER NOT EXISTS { ?sub wdt:P576 ?d }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language \"en\" }
+}")
+                                  sparql)]
+       (sort-by first (distinct (for [{:keys [sub subLabel]} bindings] [(qid-of sub) (or subLabel "")])))))))
 
-(defn cmd-subdivisions
-  "subdivisions-process! over the countries of args (qid-pairs)."
-  [args]
-  (run-per-qid args subdivisions-process!))
-
-(defn- binding-qid [b k] (some-> (get-in b [k :value]) (str/replace #"^.*/" "")))
+(defn cmd-subdivisions [args] (iter-countries subdivisions-process! args conc-wikidata))
 
 (defn territorial-orgs!
   "#{qid} of the orgs of class-qid in country-qid that are territorial
   entities (wikidata-org-classes-query, then territorial-classes-query
   100 classes at a time); nil when a query failed."
   [class-qid country-qid]
-  (when-let [pairs (wikidata-bindings
-                    (wikidata-run-query (wikidata-org-classes-query class-qid country-qid)))]
-    (let [classes (sort (into #{} (keep #(binding-qid % :cls) pairs)))
-          terr    (reduce (fn [acc batch]
-                            (Thread/sleep 1000)
-                            (if-let [bs (wikidata-bindings
-                                         (wikidata-run-query (territorial-classes-query batch)))]
-                              (into acc (keep #(binding-qid % :cls) bs))
-                              (reduced nil)))
-                          #{} (partition-all 100 classes))]
-      (when terr
-        (into #{} (for [b pairs :when (terr (binding-qid b :cls))] (binding-qid b :org)))))))
+  (when-let [pairs (sparql (wikidata-org-classes-query class-qid country-qid))]
+    (when-let [territorial (gather #{} #(some->> (sparql (territorial-classes-query %)) (map :cls))
+                                   (partition-all 100 (sort (set (map (comp qid-of :cls) pairs)))))]
+      (set (for [{:keys [org cls]} pairs :when (territorial cls)] (qid-of org))))))
 
 (defn org-level
   "Level of an org from its P1001 jurisdictions (juris-level); an org
@@ -285,77 +258,63 @@
   query, one per distinct host, the level derived per org from all its
   jurisdictions (org-level), territorial the #{qid} of the territorial
   entities among them. Pure."
-  [type bindings country-qid level1 territorial]
-  (->> (group-by #(get-in % [:org :value]) bindings)
-       (mapcat
-         (fn [[_ bs]]
-           (let [org   (binding-qid (first bs) :org)
-                 juris (into #{} (keep #(binding-qid % :juris) bs))
-                 level (org-level org juris (contains? territorial org) country-qid level1)]
-             (for [b bs
-                   :let [url (get-in b [:website :value])
-                         lbl (get-in b [:orgLabel :value])
-                         host (extract-host url)]
-                   :when host]
-               [type lbl url host level]))))
-       distinct))
+  [type bindings {:keys [country-qid level1]} territorial]
+  (distinct
+   (for [[uri bs] (group-by :org bindings)
+         :let [org   (qid-of uri)
+               juris (set (keep (comp qid-of :juris) bs))
+               level (org-level org juris (contains? territorial org) country-qid level1)]
+         {:keys [orgLabel website]} bs
+         :let [host (extract-host website)]
+         :when host]
+     [type orgLabel website host level])))
 
 (defn- wikidata-class-rows!
   "Run one class query for a country and return its rows
   (wikidata-bindings->rows); retry a failed :strict query as :light;
   look the territorial entities up when the class says :territories.
-  nil when a query failed or its answer was truncated."
-  [[qid type strictness territories] country-qid level1]
-  (let [body (or (wikidata-run-query (wikidata-query qid country-qid strictness))
-                 (when (= strictness :strict)
-                   (err (str "  [" type "] strict query failed; retrying light"))
-                   (wikidata-run-query (wikidata-query qid country-qid :light))))]
-    (if-let [bindings (wikidata-bindings body)]
-      (do (err (str "  [" type "] " (count bindings) " results"))
-          (Thread/sleep 1000)
-          (if-let [terr (if territories (territorial-orgs! qid country-qid) #{})]
-            (do (when territories
-                  (err (str "  [" type "] " (count terr) " territorial entities")))
-                (wikidata-bindings->rows type bindings country-qid level1 terr))
-            (do (err (str "  [" type "] territorial lookup failed"))
-                nil)))
-      (do (err (str "  [" type "] " (if body "truncated answer" "failed after 3 attempts")))
-          nil))))
+  nil when a query failed."
+  [{:keys [country-qid] :as ctx} [qid type strictness territories]]
+  (let [bindings    (or (sparql (wikidata-query qid country-qid strictness))
+                        (when (= strictness :strict)
+                          (sparql (wikidata-query qid country-qid :light))))
+        territorial (if territories (territorial-orgs! qid country-qid) #{})]
+    (if (and bindings territorial)
+      (wikidata-bindings->rows type bindings ctx territorial)
+      (err "  [" country-qid " " type "] query failed"))))
+
+(declare academia-tiers)
+
+(defn- country-ctx
+  "What levels an org of a country: :country-qid, :level1 (the QIDs of
+  the first-tier subdivisions), :level1-pattern (their labels) and
+  :tiers (academia-tiers, central by default). nil, with an error,
+  without its QID or subdivisions file."
+  [country-dir]
+  (if-not (fs/exists? (subdivisions-file country-dir))
+    (err "ERR: " (subdivisions-file country-dir) " missing. Run 'bb pipeline subdivisions' first")
+    (when-let [qid (country-qid country-dir)]
+      (let [subs (read-subdivisions country-dir)]
+        {:country-qid    qid
+         :level1         (set (map first subs))
+         :level1-pattern (level1-pattern (map second subs))
+         :tiers          (get academia-tiers (first (str/split country-dir #"_")) {:default "central"})}))))
+
+(def wikidata-header ["type" "label" "website" "hostname" "level"])
 
 (defn wikidata-process!
-  "Write sources/wikidata/central_admin.csv
-  (type,label,website,hostname,level), one query per class of
-  wikidata-classes, untouched when a query fails. Skip an existing
-  file unless FORCE=1; needs the subdivisions file. :ok, :skip or
-  :fail."
-  [country-qid country-dir]
-  (let [out (country-src country-dir "wikidata" "central_admin.csv")
-        sub (subdivisions-file country-dir)]
-    (cond
-      (skip? out)
-      (do (println (str "=== " country-dir " (" country-qid ") : SKIP (use FORCE=1 to refetch)"))
-          :skip)
+  "Write sources/wikidata/central_admin.csv (wikidata-header), one query
+  per class of wikidata-classes (write-source!)."
+  [country-dir]
+  (write-source!
+   country-dir "wikidata" "central_admin.csv" wikidata-header
+   (fn []
+     (when-let [ctx (country-ctx country-dir)]
+       (some->> (gather [] #(wikidata-class-rows! ctx %) wikidata-classes)
+                distinct
+                (sort-by #(nth % 3)))))))
 
-      (not (fs/exists? sub))
-      (do (err "ERR: " country-dir ": " sub " missing. Run 'bb pipeline subdivisions' first")
-          :fail)
-
-      :else
-      (let [_         (println (str "=== " country-dir " (" country-qid ") ==="))
-            level1    (into #{} (map first (rest (read-csv-raw sub))))
-            per-class (mapv #(wikidata-class-rows! % country-qid level1) wikidata-classes)]
-        (if (some nil? per-class)
-          (do (err "ERR: " country-dir ": a class query failed; " out " left untouched")
-              :fail)
-          (let [rows (->> (apply concat per-class) distinct (sort-by #(nth % 3)))]
-            (write-csv-file out ["type" "label" "website" "hostname" "level"] rows)
-            (println (str "  -> " out " (" (count rows) " entries)"))
-            :ok))))))
-
-(defn cmd-wikidata
-  "wikidata-process! over the countries of args (qid-pairs)."
-  [args]
-  (run-per-qid args wikidata-process!))
+(defn cmd-wikidata [args] (iter-countries wikidata-process! args conc-wikidata))
 
 ;; ===========================================================================
 ;;  academia -- public universities and research institutes
@@ -410,12 +369,10 @@
        "       wdt:P856 ?website .\n"
        extra
        "  FILTER NOT EXISTS { ?org wdt:P576 ?d }\n"
-       (apply str
-              (for [q academia-excluded-classes]
-                (str "  FILTER NOT EXISTS { ?org wdt:P31/wdt:P279* wd:" q " }\n")))
-       (apply str
-              (for [q academia-excluded-types]
-                (str "  FILTER NOT EXISTS { ?org wdt:P31 wd:" q " }\n")))
+       (str/join (for [q academia-excluded-classes]
+                   (str "  FILTER NOT EXISTS { ?org wdt:P31/wdt:P279* wd:" q " }\n")))
+       (str/join (for [q academia-excluded-types]
+                   (str "  FILTER NOT EXISTS { ?org wdt:P31 wd:" q " }\n")))
        ;; the territory an org answers to (P1001) and the organisations
        ;; running it (operator, parent, owner) with their own territory
        "  OPTIONAL { ?org wdt:P1001 ?juris . }\n"
@@ -508,107 +465,60 @@
   keeps the most precise row."
   {"central" 0 "central-1" 1})
 
-(defn- dedup-host-label
-  "The rows minus those repeating the [hostname label] pair of an
-  earlier one (label at index 1, hostname at index 3: academia and ror
-  rows alike). Sort by level-rank first so the best level stays."
+(defn- best-per-host-label
+  "One row per [hostname label] pair, the one of the best level, sorted
+  by host, level-rank and label: label at index 1, hostname at index 3,
+  level last (academia and ror rows alike)."
   [rows]
-  (second (reduce (fn [[seen acc] [_ label _ host :as row]]
-                    (if (seen [host label])
-                      [seen acc]
-                      [(conj seen [host label]) (conj acc row)]))
-                  [#{} []] rows)))
+  (let [order (juxt #(nth % 3) #(get level-rank (peek %) 2) second)]
+    (->> (sort-by order rows)
+         (map (juxt (juxt #(nth % 3) second) identity))
+         index-first
+         vals
+         (sort-by order))))
 
-(defn- qid-of [v] (some-> v (str/replace #"^.*/" "")))
+(defn- org-facts
+  "{:juris :auths} of the bindings of one org: the QIDs of its
+  territories, its authorities' included, and of its authorities."
+  [bs]
+  (let [values (fn [& ks] (set (for [b bs, k ks :when (k b)] (qid-of (k b)))))]
+    {:juris (values :juris :authJuris) :auths (values :auth)}))
 
 (defn academia-bindings->rows
-  "[type label website hostname level] rows of the bindings of one
-  academia class query, one per distinct host; level blank for an org
-  academia-level places nowhere, the local ones dropped. ctx:
-  :country-qid :level1 :level1-pattern :tiers. Pure."
-  [[_ type kind] bindings ctx]
-  (->> (group-by #(get-in % [:org :value]) bindings)
-       (mapcat
-         (fn [[_ bs]]
-           (let [values (fn [& ks] (into #{} (for [b bs, k ks
-                                                  :let [q (qid-of (get-in b [k :value]))]
-                                                  :when q]
-                                              q)))
-                 juris (values :juris :authJuris)
-                 auths (values :auth)
-                 label (get-in (first bs) [:orgLabel :value] "")
-                 level (academia-level (assoc ctx :kind kind :type type :label label
-                                              :juris juris :auths auths))]
-             (when (not= level "local")
-               (for [b bs
-                     :let [url  (get-in b [:website :value])
-                           host (extract-host url)]
-                     :when host]
-                 [type label url host (or level "")])))))
-       distinct))
-
-(defn- academia-ctx
-  "The context academia-level reads for country-dir, whose subdivisions
-  file must exist: :country-qid, :level1 (the QIDs of the first-tier
-  subdivisions), :level1-pattern (their labels, level1-pattern) and
-  :tiers (academia-tiers, central by default)."
-  [country-dir country-qid]
-  (let [subs (rest (read-csv-raw (subdivisions-file country-dir)))]
-    {:country-qid    country-qid
-     :level1         (into #{} (map first subs))
-     :level1-pattern (level1-pattern (map second subs))
-     :tiers          (get academia-tiers (first (str/split country-dir #"_"))
-                          {:default "central"})}))
+  "Rows (wikidata-header) of the bindings of one academia class query,
+  one per distinct host; level blank for an org academia-level places
+  nowhere, the local ones dropped. ctx: country-ctx. Pure."
+  [ctx [_ type kind] bindings]
+  (distinct
+   (for [[_ bs] (group-by :org bindings)
+         :let [label (:orgLabel (first bs) "")
+               level (academia-level (merge ctx (org-facts bs) {:kind kind :type type :label label}))]
+         :when (not= level "local")
+         {:keys [website]} bs
+         :let [host (extract-host website)]
+         :when host]
+     [type label website host (or level "")])))
 
 (defn academia-process!
-  "Write sources/wikidata/academia.csv
-  (type,label,website,hostname,level): the country's universities and
-  research institutes, level central, central-1 or blank (unknown),
-  the local ones left out, one query per class of academia-classes,
-  untouched when a query fails. Skip an existing file unless FORCE=1;
-  needs the subdivisions file. :ok, :skip or :fail."
-  [country-qid country-dir]
-  (let [out (country-src country-dir "wikidata" "academia.csv")
-        sub (subdivisions-file country-dir)]
-    (cond
-      (skip? out)
-      (do (println (str "=== " country-dir " (" country-qid ") academia : SKIP (use FORCE=1 to refetch)"))
-          :skip)
+  "Write sources/wikidata/academia.csv (wikidata-header): the country's
+  universities and research institutes, level central, central-1 or
+  blank (unknown), the local ones left out, one query per class of
+  academia-classes (write-source!). One row per org and host: an org
+  typed under two classes would count twice in propose."
+  [country-dir]
+  (write-source!
+   country-dir "wikidata" "academia.csv" wikidata-header
+   (fn []
+     (when-let [ctx (country-ctx country-dir)]
+       (some->> academia-classes
+                (gather [] (fn [[qid type _ extra :as cls]]
+                             (if-let [bindings (sparql (academia-query qid (:country-qid ctx) extra))]
+                               (academia-bindings->rows ctx cls bindings)
+                               (err "  [" country-dir " " type " " qid "] query failed"))))
+                best-per-host-label
+                (sort-by (juxt #(nth % 3) second)))))))
 
-      (not (fs/exists? sub))
-      (do (err "ERR: " country-dir ": " sub " missing. Run 'bb pipeline subdivisions' first")
-          :fail)
-
-      :else
-      (let [_    (println (str "=== " country-dir " (" country-qid ") academia ==="))
-            ctx  (academia-ctx country-dir country-qid)
-            per-class
-            (mapv (fn [[qid type :as cls]]
-                    (if-let [bindings (wikidata-bindings
-                                        (wikidata-run-query (academia-query qid country-qid (nth cls 3 nil))))]
-                      (do (err (str "  [" type " " qid "] " (count bindings) " results"))
-                          (Thread/sleep 1000)
-                          (academia-bindings->rows cls bindings ctx))
-                      (do (err (str "  [" type " " qid "] failed or truncated"))
-                          nil)))
-                  academia-classes)]
-        (if (some nil? per-class)
-          (do (err "ERR: " country-dir ": an academia query failed; " out " left untouched")
-              :fail)
-          ;; one row per org and host: an org typed under two classes or
-          ;; with two websites on one host would count twice in propose;
-          ;; central wins over central-1, a blank level loses (level-rank)
-          (let [rows (->> (apply concat per-class)
-                          (sort-by (juxt #(nth % 3) #(nth % 1) #(get level-rank (nth % 4) 2)))
-                          dedup-host-label)]
-            (write-csv-file out ["type" "label" "website" "hostname" "level"] rows)
-            (println (str "  -> " out " (" (count rows) " entries)"))
-            :ok))))))
-
-(defn cmd-academia
-  "academia-process! over the countries of args (qid-pairs)."
-  [args]
-  (run-per-qid args academia-process!))
+(defn cmd-academia [args] (iter-countries academia-process! args conc-wikidata))
 
 ;; ===========================================================================
 ;;  ror -- universities per the Research Organization Registry
@@ -634,17 +544,6 @@
 (def ror-university-pattern
   #"(?iu)universit|univerz|uniwersytet|universidad|yliopisto|háskól|egyetem|πανεπιστήμ|университет|університет|üniversite|大学|대학|جامعة|دانشگاه|विश्वविद्यालय|polytech|politecn|politécn|politeknik|hochschule|institute of technology|instituto tecnol|école (?:nationale|normale|centrale|polytechnique|des mines|des ponts|supérieure)")
 
-(def iso3->iso2
-  "ISO3 -> ISO2 of data/world-governments.csv, plus Kosovo's user-assigned XK."
-  (delay (into {"XKS" "XK"}
-               (for [row (read-csv-file "data/world-governments.csv")
-                     :let [iso3 (get row "iso3") iso2 (get row "iso2")]
-                     :when (not (or (str/blank? iso3) (str/blank? iso2)))]
-                 [iso3 iso2]))))
-
-(defn ror-country-code [country-dir]
-  (get @iso3->iso2 (first (str/split country-dir #"_"))))
-
 (def ror-id-alphabet
   "The characters a ROR id draws on after its leading 0 (Crockford's
   base32: no i, l, o, u)."
@@ -655,13 +554,12 @@
   with prefix, parsed: {:items [...] :number_of_results n}, items capped
   at one page of 20; nil on failure or on an unreadable answer."
   [iso2 prefix]
-  (parse-json (http-get ror-api-url
-                        {:timeout 60
-                         :query-params {"filter" (str "types:education,status:active,"
-                                                      "locations.geonames_details.country_code:" iso2)
-                                        ;; the slash needs escaping in the Lucene syntax
-                                        "query.advanced" (str "id:*ror.org\\/" prefix "*")}})
-              true))
+  (http-get-json ror-api-url
+                 {:timeout 60
+                  :query-params {"filter" (str "types:education,status:active,"
+                                               "locations.geonames_details.country_code:" iso2)
+                                 ;; the slash needs escaping in the Lucene syntax
+                                 "query.advanced" (str "id:*ror.org\\/" prefix "*")}}))
 
 (defn ror-fetch-all
   "Every active education organisation of a country, nil when a request
@@ -675,11 +573,7 @@
      (let [n (or number_of_results 0)]
        (if (<= n 20)
          (vec items)
-         (let [orgs (reduce (fn [acc c]
-                              (if-let [more (ror-fetch-all iso2 (str prefix c))]
-                                (into acc more)
-                                (reduced nil)))
-                            [] ror-id-alphabet)]
+         (let [orgs (gather [] #(ror-fetch-all iso2 (str prefix %)) ror-id-alphabet)]
            (if (= n (count orgs))
              orgs
              (do (err "ERR: ROR " iso2 ": " n " orgs under id prefix " prefix
@@ -699,44 +593,36 @@
   business), national (a national university class), the descriptions
   in Chinese, Japanese and Korean, the territories and authorities."
   [qids]
-  (let [values #(str/join " " (map (fn [q] (str "wd:" q)) %))]
-    (str "SELECT ?org ?private ?national ?desc ?juris ?auth ?authJuris WHERE {\n"
-         "  VALUES ?org { " (values qids) " }\n"
-         "  BIND((EXISTS { ?org wdt:P31/wdt:P279* ?p . VALUES ?p { " (values academia-excluded-classes) " } }\n"
-         "        || EXISTS { ?org wdt:P31 ?b . VALUES ?b { wd:Q4830453 wd:Q783794 } }) AS ?private)\n"
-         "  BIND(EXISTS { ?org wdt:P31/wdt:P279* ?n . VALUES ?n { " (values national-university-classes) " } } AS ?national)\n"
-         "  OPTIONAL { ?org schema:description ?desc . FILTER(lang(?desc) IN (\"ja\", \"zh\", \"zh-hant\", \"ko\")) }\n"
-         "  OPTIONAL { ?org wdt:P1001 ?juris . }\n"
-         "  OPTIONAL { ?org wdt:P137|wdt:P749|wdt:P127 ?auth .\n"
-         "             OPTIONAL { ?auth wdt:P1001 ?authJuris . } }\n"
-         "}")))
+  (str "SELECT ?org ?private ?national ?desc ?juris ?auth ?authJuris WHERE {\n"
+       "  VALUES ?org { " (wd-values qids) " }\n"
+       "  BIND((EXISTS { ?org wdt:P31/wdt:P279* ?p . VALUES ?p { " (wd-values academia-excluded-classes) " } }\n"
+       "        || EXISTS { ?org wdt:P31 ?b . VALUES ?b { wd:Q4830453 wd:Q783794 } }) AS ?private)\n"
+       "  BIND(EXISTS { ?org wdt:P31/wdt:P279* ?n . VALUES ?n { " (wd-values national-university-classes) " } } AS ?national)\n"
+       "  OPTIONAL { ?org schema:description ?desc . FILTER(lang(?desc) IN (\"ja\", \"zh\", \"zh-hant\", \"ko\")) }\n"
+       "  OPTIONAL { ?org wdt:P1001 ?juris . }\n"
+       "  OPTIONAL { ?org wdt:P137|wdt:P749|wdt:P127 ?auth .\n"
+       "             OPTIONAL { ?auth wdt:P1001 ?authJuris . } }\n"
+       "}"))
 
 (defn ror-wikidata-facts
   "{qid {:private? :national? :juris :auths}} of qids, 100 per query;
   nil when a query failed."
   [qids]
-  (reduce (fn [acc batch]
-            (if-let [bindings (wikidata-bindings (wikidata-run-query (ror-wikidata-query batch)))]
-              (do (Thread/sleep 1000)
-                  (into acc
-                        (for [[org bs] (group-by #(qid-of (get-in % [:org :value])) bindings)
-                              :let [values (fn [k] (into #{} (keep #(qid-of (get-in % [k :value])) bs)))
-                                    flag?  (fn [k] (some #(= "true" (get-in % [k :value])) bs))
-                                    descs  (keep #(get-in % [:desc :value]) bs)
-                                    desc?  (fn [re] (some #(re-find re %) descs))]]
-                          [org {:private?  (boolean (or (flag? :private) (desc? private-description-pattern)))
-                                :national? (boolean (or (flag? :national) (desc? national-description-pattern)))
-                                :juris     (into (values :juris) (values :authJuris))
-                                :auths     (values :auth)}])))
-              (reduced nil)))
-          {} (partition-all 100 (distinct qids))))
+  (gather {}
+          (fn [batch]
+            (when-let [bindings (sparql (ror-wikidata-query batch))]
+              (for [[org bs] (group-by :org bindings)
+                    :let [flag? (fn [k re] (boolean (some #(or (= "true" (k %)) (re-find re (:desc % ""))) bs)))]]
+                [(qid-of org) (assoc (org-facts bs)
+                                     :private?  (flag? :private private-description-pattern)
+                                     :national? (flag? :national national-description-pattern))])))
+          (partition-all 100 (distinct qids))))
 
 (defn ror-org->row
   "[ror label website hostname wikidata level] of a ROR organisation;
   nil without a university name or a website, or when the Wikidata
   facts of its QID say private or local. Level blank when
-  academia-level places it nowhere. ctx: :country-qid :level1
-  :level1-pattern :tiers. Pure."
+  academia-level places it nowhere. ctx: country-ctx. Pure."
   [ctx facts {:keys [id names links] :as org}]
   (let [all-names (keep :value names)
         label (or (some #(when (some #{"ror_display"} (:types %)) (:value %)) names)
@@ -749,115 +635,45 @@
         level (when university?
                 (academia-level (assoc ctx :kind :university
                                        :type (if national? "national_university" "education")
-                                       :label label :juris (or juris #{}) :auths (or auths #{}))))]
+                                       :label label :juris juris :auths auths)))]
     (when (and host university? (valid-hostname? host)
                (not private?) (not= level "local"))
       [(str/replace id #"^https://ror\.org/" "") label url host (or wd "") (or level "")])))
 
-(def country-qids
-  "{country_dir wikidata_qid} of data/country_qid.csv."
-  (delay (into {} (for [row (read-csv-file qid-map-file)]
-                    [(get row "country_dir") (get row "wikidata_qid")]))))
-
 (defn ror-process!
-  "Write sources/ror/universities.csv
-  (ror,label,website,hostname,wikidata,level): the country's public
+  "Write sources/ror/universities.csv: the country's public
   universities per ROR (ror-org->row), one row per org and host, the
-  most precise level winning. Skip an existing file unless FORCE=1;
-  needs the subdivisions file. :ok, :skip or :fail (nothing written)."
+  most precise level winning (write-source!)."
   [country-dir]
-  (let [out  (country-src country-dir "ror" "universities.csv")
-        sub  (subdivisions-file country-dir)
-        iso2 (ror-country-code country-dir)]
-    (cond
-      (skip? out)
-      (do (println (str "=== " country-dir " ror : SKIP (use FORCE=1 to refetch)"))
-          :skip)
+  (write-source!
+   country-dir "ror" "universities.csv" ["ror" "label" "website" "hostname" "wikidata" "level"]
+   (fn []
+     (when-let [ctx (country-ctx country-dir)]
+       (when-let [orgs (ror-fetch-all (government-field country-dir "iso2"))]
+         (when-let [facts (ror-wikidata-facts (keep ror-org-wikidata orgs))]
+           (best-per-host-label (keep #(ror-org->row ctx facts %) orgs))))))))
 
-      (nil? iso2)
-      (do (err "ERR: " country-dir ": no ISO2 code in data/world-governments.csv") :fail)
-
-      (not (fs/exists? sub))
-      (do (err "ERR: " country-dir ": " sub " missing. Run 'bb pipeline subdivisions' first")
-          :fail)
-
-      :else
-      (let [_     (println (str "=== " country-dir " (" iso2 ") ror ==="))
-            ctx   (academia-ctx country-dir (get @country-qids country-dir))
-            orgs  (ror-fetch-all iso2)
-            facts (when orgs (ror-wikidata-facts (keep ror-org-wikidata orgs)))]
-        (cond
-          (nil? orgs)
-          (do (err "ERR: " country-dir ": a ROR request failed; " out " left untouched") :fail)
-
-          (nil? facts)
-          (do (err "ERR: " country-dir ": a Wikidata query failed; " out " left untouched") :fail)
-
-          :else
-          (let [rows (->> orgs
-                          (keep #(ror-org->row ctx facts %))
-                          (sort-by (juxt #(nth % 3) #(get level-rank (nth % 5) 2) #(nth % 1)))
-                          dedup-host-label)]
-            (write-csv-file out ["ror" "label" "website" "hostname" "wikidata" "level"] rows)
-            (println (str "  -> " out " (" (count rows) " universities of "
-                          (count orgs) " education orgs)"))
-            :ok))))))
-
-(defn cmd-ror
-  "ror-process! over the countries of args (all by default)."
-  [args]
-  (iter-countries ror-process! args conc-ror))
+(defn cmd-ror [args] (iter-countries ror-process! args conc-ror))
 
 ;; ===========================================================================
 ;;  iana -- ccTLD and its manager
 ;; ===========================================================================
 
-(defn iana-portal-for [country-dir]
-  (let [target (country-slug country-dir)]
-    (some (fn [row]
-            (when (= (normalize-name (get row "Country")) target)
-              (get row "Government Portal Domain")))
-          (read-csv-file "data/world-governments.csv"))))
-
-(defn iana-fetch-html [cctld]
-  (http-get (str "https://www.iana.org/domains/root/db/" cctld ".html")
-            {:timeout 30}))
-
-(defn iana-extract-field [html h2]
-  (when html
-    (when-let [match (second
-                       (re-find (re-pattern
-                                  (str "<h2>" (java.util.regex.Pattern/quote h2)
-                                       "</h2>[\\s\\S]*?<b>([^<]+)"))
-                                html))]
-      (str/trim match))))
-
-(def iana-header ["country_dir" "cctld" "manager"])
-
-(defn iana-process! [country-dir]
-  (let [portal (iana-portal-for country-dir)]
-    (if (str/blank? portal)
-      (err "  [" country-dir "] no portal in data/world-governments.csv")
-      (let [cctld (-> portal (str/split #"\.") last str/lower-case)]
-        (cond
-          (or (str/blank? cctld) (< (count cctld) 2))
-          (err "  [" country-dir "] invalid cctld derived from '" portal "'")
-
-          (table-row-done? "iana" country-dir)
-          (println (str "=== " country-dir " (." cctld ") : SKIP"))
-
-          :else
-          (do
-            (println (str "=== " country-dir " (." cctld ") ==="))
-            (if-let [html (iana-fetch-html cctld)]
-              (let [manager (or (iana-extract-field html "ccTLD Manager")
-                                (iana-extract-field html "Sponsoring Organisation")
-                                "")]
-                (upsert-table-row! "iana" iana-header country-dir
-                                   {"cctld" (str "." cctld) "manager" manager})
-                (println (str "  -> " (source-table "iana") " (manager: " (or (not-empty manager) "?") ")"))
-                (Thread/sleep 1000))
-              (do (err "  failed after 3 attempts for ." cctld) :fail))))))))
+(defn iana-process!
+  "Set the ccTLD of a country, the one of its portal, and its manager
+  in data/sources/iana.csv (update-table!)."
+  [country-dir]
+  (if-let [portal (government-field country-dir "Government Portal Domain")]
+    (let [cctld (str/lower-case (last (str/split portal #"\.")))]
+      (update-table!
+       "iana" ["country_dir" "cctld" "manager"] country-dir
+       (fn []
+         (when-let [html (http-get (str "https://www.iana.org/domains/root/db/" cctld ".html"))]
+           {"cctld"   (str "." cctld)
+            "manager" (str/trim (or (second (re-find #"<h2>ccTLD Manager</h2>[\s\S]*?<b>([^<]+)" html))
+                                    (second (re-find #"<h2>Sponsoring Organisation</h2>[\s\S]*?<b>([^<]+)" html))
+                                    ""))}))))
+    (err "  [" country-dir "] no portal in data/world-governments.csv")))
 
 (defn cmd-iana [args] (iter-countries iana-process! args conc-iana))
 
@@ -866,7 +682,6 @@
 ;; ===========================================================================
 
 (def factbook-map-file "data/factbook_gec.csv")
-(def factbook-tree-cache "/tmp/world-gov-factbook-tree.json")
 
 (defn cmd-build-gec
   "Write data/factbook_gec.csv (country_dir,gec,region) from the file
@@ -876,66 +691,35 @@
   (build-country-map!
    factbook-map-file ["country_dir" "gec" "region"] "data/factbook_aliases.csv" "Factbook GEC"
    (fn []
-     (when (or (not (fs/exists? factbook-tree-cache)) force?)
-       (when-let [body (http-get "https://api.github.com/repos/factbook/factbook.json/git/trees/master?recursive=1"
-                                 {:timeout 30 :accept "application/json"})]
-         (spit factbook-tree-cache body)))
-     (when-let [summary (when (fs/exists? factbook-tree-cache)
-                          (http-get "https://raw.githubusercontent.com/factbook/factbook.json/master/SUMMARY.md"))]
-       (let [tree (-> (slurp factbook-tree-cache)
-                      (json/parse-string true)
-                      :tree)
-             json-paths (->> tree
-                             (filter #(str/ends-with? (:path %) ".json"))
-                             (map :path))
-             region-by-gec (into {}
-                                 (for [p json-paths
-                                       :let [[region file] (str/split p #"/")]
-                                       ;; package.json sits at the root: no region
-                                       :when file
-                                       :let [gec (str/replace file #"\.json$" "")]]
-                                   [gec region]))
-             pairs (for [[_ gec name] (re-seq #"`([a-z]+)` ([^`\n]+)" summary)]
-                     [gec name (normalize-name name)])
-             slug->dir @slug->country-dir]
-         (for [[gec _name norm] pairs
-               :let [dir (get slug->dir norm)
-                     region (get region-by-gec gec)]
-               :when (and dir region)]
-           [dir gec region]))))))
+     (let [tree    (http-get-json "https://api.github.com/repos/factbook/factbook.json/git/trees/master?recursive=1")
+           summary (http-get "https://raw.githubusercontent.com/factbook/factbook.json/master/SUMMARY.md")
+           regions (into {} (for [{:keys [path]} (:tree tree)
+                                  :let [[_ region gec] (re-matches #"([^/]+)/([^/]+)\.json" path)]
+                                  :when gec]
+                              [gec region]))]
+       (for [[_ gec name] (re-seq #"`([a-z]+)` ([^`\n]+)" (or summary ""))
+             :let [dir (@slug->country-dir (normalize-name name))]
+             :when (and dir (regions gec))]
+         [dir gec (regions gec)])))))
 
-(defn decode-html-entities [s]
-  (when s
-    ;; &amp; is decoded LAST among entities: decoding it first would turn a
-    ;; double-encoded &amp;lt; into &lt; then <, and the tag-strip below
-    ;; would swallow the text. Astral codepoints (emojis) need
-    ;; Character/toChars -- (char n) throws beyond 0xFFFF.
-    (-> s
-        (str/replace #"&#x([0-9a-fA-F]+);"
-                     (fn [[_ hex]]
-                       (String. (Character/toChars (Integer/parseInt hex 16)))))
-        (str/replace #"&#(\d+);"
-                     (fn [[_ n]]
-                       (String. (Character/toChars (Integer/parseInt n)))))
-        (str/replace #"&lt;" "<")
-        (str/replace #"&gt;" ">")
-        (str/replace #"&quot;" "\"")
-        (str/replace #"&eacute;" "é") (str/replace #"&egrave;" "è")
-        (str/replace #"&ecirc;" "ê")  (str/replace #"&agrave;" "à")
-        (str/replace #"&acirc;" "â")  (str/replace #"&ccedil;" "ç")
-        (str/replace #"&ouml;" "ö")   (str/replace #"&auml;" "ä")
-        (str/replace #"&uuml;" "ü")   (str/replace #"&ntilde;" "ñ")
-        (str/replace #"&amp;" "&")
-        (str/replace #"<[^>]+>" "")
-        (str/replace #"\s+" " ")
-        str/trim)))
+(def html-entities
+  ;; &amp; comes LAST: decoding it first would turn a double-encoded
+  ;; &amp;lt; into &lt; then <, and the tag-strip would swallow the text
+  [["&lt;" "<"] ["&gt;" ">"] ["&quot;" "\""] ["&eacute;" "é"] ["&egrave;" "è"]
+   ["&ecirc;" "ê"] ["&agrave;" "à"] ["&acirc;" "â"] ["&ccedil;" "ç"]
+   ["&ouml;" "ö"] ["&auml;" "ä"] ["&uuml;" "ü"] ["&ntilde;" "ñ"] ["&amp;" "&"]])
 
-(defn cia-extract [gov-json paths]
-  (loop [m gov-json [k & ks] paths]
-    (cond
-      (nil? k) (-> m :text decode-html-entities)
-      (map? m) (recur (get m k) ks)
-      :else nil)))
+(defn decode-html
+  "The text of an HTML fragment: entities decoded, tags dropped, blanks
+  collapsed. Astral codepoints need Character/toChars: (char n) throws
+  beyond 0xFFFF."
+  [s]
+  (let [codepoint (fn [radix] (fn [[_ n]] (String. (Character/toChars (Integer/parseInt n radix)))))
+        s (-> s
+              (str/replace #"&#x([0-9a-fA-F]+);" (codepoint 16))
+              (str/replace #"&#(\d+);" (codepoint 10)))]
+    (single-line (str/replace (reduce (fn [s [entity c]] (str/replace s entity c)) s html-entities)
+                              #"<[^>]+>" ""))))
 
 (def cia-fields
   "[column path-in-the-Government-section] of the Factbook fields kept."
@@ -945,30 +729,19 @@
    ["head_of_government"      ["Executive branch" "head of government"]]
    ["judicial_highest_courts" ["Judicial branch" "highest court(s)"]]])
 
-(def cia-header (into ["country_dir"] (map first cia-fields)))
-
-(defn cia-process! [gec-of country-dir]
-  (let [map-row (get gec-of country-dir)]
-    (if-not map-row
-      (err "  [" country-dir "] no Factbook GEC mapping")
-      (let [[_ gec region] map-row]
-        (if (table-row-done? "cia_factbook" country-dir)
-          (println (str "=== " country-dir " (" gec ") : SKIP"))
-          (do
-            (println (str "=== " country-dir " (" gec ", " region ") ==="))
-            (let [url (str "https://raw.githubusercontent.com/factbook/factbook.json/master/"
-                           region "/" gec ".json")
-                  body (http-get url {:timeout 30 :accept "application/json"})]
-              (if (str/blank? body)
-                (do (err "  fetch failed") :fail)
-                (let [gov (:Government (parse-json body true))]
-                  (if (nil? gov)
-                    (do (err "  no Government section in response (or unreadable answer)") :fail)
-                    (do (upsert-table-row! "cia_factbook" cia-header country-dir
-                                           (into {} (for [[k path] cia-fields]
-                                                      [k (cia-extract gov (map keyword path))])))
-                        (println (str "  -> " (source-table "cia_factbook")))
-                        (Thread/sleep 1000))))))))))))
+(defn cia-process!
+  "Set the cia-fields of a country in data/sources/cia_factbook.csv
+  (update-table!), gec-of the rows of factbook-map-file."
+  [gec-of country-dir]
+  (if-let [[_ gec region] (gec-of country-dir)]
+    (update-table!
+     "cia_factbook" (into ["country_dir"] (map first cia-fields)) country-dir
+     (fn []
+       (when-let [gov (:Government (http-get-json (str "https://raw.githubusercontent.com/factbook/factbook.json/master/"
+                                                       region "/" gec ".json")))]
+         (into {} (for [[col path] cia-fields]
+                    [col (some-> (get-in gov (conj (mapv keyword path) :text)) decode-html)])))))
+    (err "  [" country-dir "] no Factbook GEC mapping")))
 
 (defn cmd-cia [args]
   (if (fs/exists? factbook-map-file)
@@ -988,39 +761,29 @@
   (build-country-map!
    un-desa-map-file ["country_dir" "un_id" "un_name"] "data/un_desa_aliases.csv" "UN/DESA id"
    (fn []
-     (when-let [body (http-get-curl "https://publicadministration.un.org/egovkb/en-us/Data-Center")]
-       (let [pairs (->> (re-seq #"/Data/Country-Information/id/(\d+)-([A-Za-z-]+)" body)
-                        (map (fn [[_ id name]] [id name (normalize-name name)]))
-                        distinct)
-             slug->dir @slug->country-dir]
-         (for [[id name norm] pairs
-               :let [dir (get slug->dir norm)]
-               :when dir]
-           [dir id name]))))))
+     (for [[_ id name] (distinct (re-seq #"/Data/Country-Information/id/(\d+)-([A-Za-z-]+)"
+                                         (or (http-get-curl "https://publicadministration.un.org/egovkb/en-us/Data-Center") "")))
+           :let [dir (@slug->country-dir (normalize-name name))]
+           :when dir]
+       [dir id name]))))
 
-(def un-desa-header ["country_dir" "national_portal" "egdi_rank"])
-
-(defn un-desa-process! [un-id-of country-dir]
-  (let [map-row (get un-id-of country-dir)]
-    (if-not map-row
-      (err "  [" country-dir "] no UN/DESA id mapping")
-      (let [[_ un-id un-name] map-row]
-        (if (table-row-done? "un_desa" country-dir)
-          (println (str "=== " country-dir " (UN id=" un-id ") : SKIP"))
-          (do
-            (println (str "=== " country-dir " (UN id=" un-id " " un-name ") ==="))
-            (let [url (str "https://publicadministration.un.org/egovkb/en-us/Data/Country-Information/id/"
-                           un-id "-" un-name)
-                  html (http-get-curl url)]
-              (if (str/blank? html)
-                (do (err "  fetch failed") :fail)
-                (let [portal (second (re-find #"<a href=\"([^\"]+)\">National Portal</a>" html))
-                      rank (re-find #"Rank \d+ of \d+" html)]
-                  (upsert-table-row! "un_desa" un-desa-header country-dir
-                                     {"national_portal" (or portal "") "egdi_rank" (or rank "")})
-                  (println (str "  -> " (source-table "un_desa") " (portal: " (or portal "?")
-                                ", " (or rank "no rank") ")"))
-                  (Thread/sleep 1000))))))))))
+(defn un-desa-process!
+  "Set the national portal and EGDI rank of a country in
+  data/sources/un_desa.csv (update-table!), un-id-of the rows of
+  un-desa-map-file."
+  [un-id-of country-dir]
+  (if-let [[_ un-id un-name] (un-id-of country-dir)]
+    (update-table!
+     "un_desa" ["country_dir" "national_portal" "egdi_rank"] country-dir
+     (fn []
+       (let [html   (or (http-get-curl (str "https://publicadministration.un.org/egovkb/en-us/Data/Country-Information/id/"
+                                            un-id "-" un-name)) "")
+             portal (second (re-find #"<a href=\"([^\"]+)\">National Portal</a>" html))
+             rank   (re-find #"Rank \d+ of \d+" html)]
+         ;; neither: a maintenance page served with a 200
+         (when (or portal rank)
+           {"national_portal" (str/trim (or portal "")) "egdi_rank" (or rank "")}))))
+    (err "  [" country-dir "] no UN/DESA id mapping")))
 
 (defn cmd-un-desa [args]
   (if (fs/exists? un-desa-map-file)
@@ -1070,7 +833,7 @@
   hosts of the country's code sources, deleted when it has none."
   [country-dir]
   (let [out  (country-src country-dir "sopc" "hosts.csv")
-        rows (->> (get @sopc-hosts-by-iso2 (ror-country-code country-dir))
+        rows (->> (get @sopc-hosts-by-iso2 (government-field country-dir "iso2"))
                   index-first
                   (sort-by key))]
     (if (empty? rows)
@@ -1096,46 +859,28 @@
 
 (defn cmd-enrich
   "Run build-qid, build-gec, build-un-ids and subdivisions, then the
-  six sources in parallel, their logs shown once all finish. 1 when a
-  step failed, 0 otherwise."
+  six sources in parallel, the end of their logs shown once all finish.
+  1 when a step failed, 0 otherwise."
   [args]
   (err "-> build-qid + build-gec + build-un-ids + subdivisions…")
-  (let [built (conj (mapv #(% nil) [cmd-build-qid cmd-build-gec cmd-build-un-ids])
-                    (cmd-subdivisions args))
-        _     (err "-> wikidata + ror + sopc + iana + cia + un-desa (all in parallel)…")
-        logs  (fs/create-temp-dir)
-        spawn (fn [name f]
-                (future
-                  (try
-                    (let [out-file (str logs "/" name ".log")]
-                      (with-open [w (io/writer out-file)]
-                        ;; a source returns 1 when a country failed
-                        (if (= 1 (binding [*out* w] (f args)))
-                          [name :fail "a country failed (see its log below)"]
-                          [name :ok nil])))
-                    (catch Exception e
-                      [name :fail (str (.getMessage e)
-                                       " (" (.getName (class e)) ")")]))))
+  (let [built   (mapv #(% args) [cmd-build-qid cmd-build-gec cmd-build-un-ids cmd-subdivisions])
+        _       (err "-> wikidata + ror + sopc + iana + cia + un-desa (all in parallel)…")
         ;; academia after wikidata, not beside it: both query the same
         ;; SPARQL endpoint, conc-wikidata at a time
-        sources [["wikidata" #(max (cmd-wikidata %) (cmd-academia %))]
-                 ["ror"      cmd-ror]
-                 ["sopc"     cmd-sopc]
-                 ["iana"     cmd-iana]
-                 ["cia"      cmd-cia]
-                 ["un_desa"  cmd-un-desa]]
-        futures (mapv (fn [[n f]] (spawn n f)) sources)
-        results (mapv deref futures)]
-    (doseq [[name status msg] results]
-      (err (str (if (= status :ok) "  ✓ " "  ✗ ") name
-                (if (= status :ok) " OK"
-                    (str " failed: " (or msg "(no message)"))))))
-    (println "\n=== enrich summary ===")
-    (doseq [[name _] sources]
-      (println (str "--- " name " ---"))
-      (let [log-file (str logs "/" name ".log")]
-        (when (fs/exists? log-file)
-          (doseq [l (take-last 10 (str/split-lines (slurp log-file)))]
-            (println l)))))
-    (fs/delete-tree logs)
-    (if (or (some #{1} built) (some #(= :fail (second %)) results)) 1 0)))
+        sources [["wikidata" #(max (cmd-wikidata args) (cmd-academia args))]
+                 ["ror"      #(cmd-ror args)]
+                 ["sopc"     #(cmd-sopc args)]
+                 ["iana"     #(cmd-iana args)]
+                 ["cia"      #(cmd-cia args)]
+                 ["un_desa"  #(cmd-un-desa args)]]
+        run     (fn [[source f]]
+                  (let [log (java.io.StringWriter.)]
+                    [source log (try (binding [*out* log] (f))
+                                     (catch Exception e
+                                       (err source ": " (.getMessage e) " (" (.getName (class e)) ")")
+                                       1))]))
+        results (bounded-pmap (count sources) run sources)]
+    (doseq [[source log code] results]
+      (println (str "--- " source (if (= 1 code) " ✗ failed" " ✓ OK") " ---"))
+      (run! println (take-last 10 (str/split-lines (str log)))))
+    (if (some #{1} (concat built (map peek results))) 1 0)))

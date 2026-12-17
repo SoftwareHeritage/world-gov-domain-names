@@ -58,8 +58,9 @@ a page).
 
 The HTTPS status and MX of each host and the outcome of each crt.sh
 fetch, all dated, live in the local [[https://github.com/datalevin/datalevin][Datalevin]] database =data/.db=
-(git-ignored). Probes run on unprobed hosts, and with =MAX_AGE=<days>=
-on older ones; =retry= replays the failed fetches. =aggregate= publishes
+(git-ignored). Probes run on unprobed hosts and on the =dig error= ones,
+and with =MAX_AGE=<days>= on older ones, 6 at a time: with more
+=PARALLEL= requests, the name servers of a zone start to fail; =retry= replays the failed fetches. =aggregate= publishes
 the last HTTPS status and MX of every host in
 =data/public-sector-domains.csv=, which other repositories read rather
 than the database (swh-sopc-data-sources, to leave the closed hosts out
@@ -89,9 +90,9 @@ chain the targeted commands:
 
   # enrich -- sources/ and data/sources/
   build-qid | build-gec | build-un-ids   # country_dir -> source id files
-  subdivisions [Q:C…]     # first-level subdivisions (Wikidata P150)
-  wikidata [Q:C…]         # central administration -> sources/wikidata/central_admin.csv
-  academia [Q:C…]         # universities and research institutes -> sources/wikidata/academia.csv
+  subdivisions [C…]       # first-level subdivisions (Wikidata P150)
+  wikidata [C…]           # central administration -> sources/wikidata/central_admin.csv
+  academia [C…]           # universities and research institutes -> sources/wikidata/academia.csv
   ror [C…]                # public universities per ROR -> sources/ror/universities.csv
   sopc [C…]               # hosts of the code sources of swh-sopc-data-sources
   iana | cia | un-desa [C…]  # one row per country in data/sources/
@@ -113,9 +114,9 @@ chain the targeted commands:
   govuk                   # the UK registry (CDDO list)
 #+end_src
 
-=C= is a country dir or its ISO3 code (=FRA_france=, =FRA=), =Q:C= a
-country dir or a =QID:country_dir= pair. An enrichment file already
-there is skipped unless =FORCE=1=; a failed query leaves it untouched.
+=C= is a country dir or its ISO3 code (=FRA_france=, =FRA=). An
+enrichment file already there is skipped unless =FORCE=1=; a failed
+query leaves it untouched.
 
 * The policy table
 
@@ -164,7 +165,7 @@ For each candidate no confirmed or excluded domain covers:
 | 3+ Wikidata mentions, none federal/national/sovereign            | -5              |
 
 Clamped to =[0, 10]=; the penalties spare hosts known as subnational. A
-registrable domain holding three candidates or more gets its own row,
+registrable domain holding two candidates or more gets its own row,
 source =parent=. =level= comes from the Wikidata jurisdiction (P1001:
 the country, a first-level subdivision or lower); a government agency
 without one that is itself a territorial entity (a city, a village, a
@@ -190,7 +191,7 @@ the source id mappings and their aliases, and =public_suffix_list.dat=
 |------------+----------------------------------------------------------------------------+----------------------------|
 | =FORCE=    | overwrite outputs, re-probe every host                                     | unset                      |
 | =MAX_AGE=  | days: re-probe older probes, fetch only the roots due                      | unset                      |
-| =PARALLEL= | concurrent requests                                                        | varies                     |
+| =PARALLEL= | concurrent requests                                                        | 6 (fetch 4, retry 2)       |
 | =TIMEOUT=  | HTTPS timeout of a probe, in seconds                                       | =5=                        |
 | =SOPC_DIR= | swh-sopc-data-sources checkout: its sources, read by most commands          | =../swh-sopc-data-sources= |
 | =CONC_*=   | countries in parallel per source (WIKIDATA, ROR, IANA, CIA, UN_DESA)       | 3, 2, 4, 8, 4              |

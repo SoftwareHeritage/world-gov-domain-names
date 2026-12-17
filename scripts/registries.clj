@@ -5,7 +5,6 @@
   detect-from-directories.clj. pipeline.clj dispatches."
   (:require [common :refer :all]
             [enrich :as enrich]
-            [cheshire.core :as json]
             [clojure.data.csv :as csv]
             [clojure.string :as str]))
 
@@ -73,38 +72,15 @@
          (str "SELECT ?gss ?web WHERE {\n"
               "  ?item wdt:P1001 ?area ; wdt:P856 ?web .\n"
               "  ?area wdt:P836 ?gss . }")]]
-    (->> queries
-         (mapcat (fn [q]
-                   ;; A missing (network failure) or truncated (invalid
-                   ;; JSON) WDQS answer must not pass for an empty result:
-                   ;; up to 3 attempts, then fail loudly rather than
-                   ;; silently under-excluding.
-                   (loop [attempt 1]
-                     (let [body (enrich/wikidata-run-query q)
-                           _ (Thread/sleep 1000)
-                           parsed
-                           (if (str/blank? body)
-                             (do (err "  [govuk] no WDQS response"
-                                      " (attempt " attempt ")")
-                                 ::fail)
-                             (try (-> (json/parse-string body true)
-                                      :results :bindings)
-                                  (catch Exception e
-                                    (err "  [govuk] truncated WDQS response"
-                                         " (attempt " attempt "): "
-                                         (.getMessage e))
-                                    ::fail)))]
-                       (cond (not= parsed ::fail) parsed
-                             (< attempt 3) (recur (inc attempt))
-                             :else (throw (ex-info (str "WDQS query failed "
-                                                        "3 times, aborting")
-                                                   {})))))))
-         (keep (fn [b]
-                 (let [label (govuk-label-of-website (get-in b [:web :value] ""))
-                       gss   (get-in b [:gss :value] "")]
-                   (when (and label (not (re-find govuk-national-gss gss)))
-                     label))))
-         set)))
+    ;; A failed or truncated WDQS answer must not pass for an empty
+    ;; result: up to 3 attempts, then fail loudly rather than silently
+    ;; under-excluding.
+    (set (for [q queries
+               {:keys [web gss]} (or (some identity (repeatedly 3 #(enrich/sparql q)))
+                                     (throw (ex-info "WDQS query failed 3 times, aborting" {})))
+               :let [label (govuk-label-of-website web)]
+               :when (and label (not (re-find govuk-national-gss (or gss ""))))]
+           label))))
 
 (defn cmd-govuk [_]
   ;; Build the GBR sub-central list: every gov.uk label belonging to a

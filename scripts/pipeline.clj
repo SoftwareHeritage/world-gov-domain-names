@@ -1,83 +1,10 @@
 #!/usr/bin/env bb
 ;; world-gov-domain-names -- full pipeline (Babashka).
 ;;
-;; Four phases, each an aggregated command chaining targeted commands
-;; in dependency order; every targeted command writes one kind of file.
-;;
-;;   collect            the harvest: fetch (+ retry on failure), normalize,
-;;                      probe, mx, probe-roots -> sources/harvest/, data/.db
-;;   enrich             the per-country sources: build-qid, build-gec,
-;;                      build-un-ids, subdivisions, then wikidata (+ academia)
-;;                      + ror/iana/cia/un-desa in parallel
-;;                      -> sources/wikidata/, sources/ror/, data/sources/
-;;   build              the consolidated files: aggregate, domains -> data/
-;;   report             the curation files: propose (+ todo), summary
-;;                      -> proposed.csv, to_curate.csv, summary.md
-;;   all                collect + enrich + build + report
-;;
-;; Targeted commands (collect):
-;;   fetch [DOM…]       crt.sh fetch (every harvest root, or those due with
-;;                      MAX_AGE) -> outcome and date in data/.db
-;;   retry [DOM…]       retry the roots whose last fetch failed (data/.db)
-;;   normalize          clean every harvest file (sources/harvest/<root>.csv);
-;;                      a host under two harvested roots stays in the deeper file
-;;   probe [DOM…]       HTTPS HEAD probe of the harvested hosts not probed yet
-;;                      -> data/.db
-;;   mx [DOM…]          DNS MX lookup of the harvested hosts -> data/.db
-;;                      (email signal)
-;;   probe-roots [C…]   HTTPS HEAD + MX of the confirmed roots that have no
-;;                      harvest file -> data/.db
-;;
-;; Targeted commands (enrich):
-;;   build-qid          country_dir -> Wikidata QID: data/country_qid.csv
-;;   build-gec          country_dir -> Factbook GEC code: data/factbook_gec.csv
-;;   build-un-ids       country_dir -> UN/DESA id: data/un_desa_ids.csv
-;;   subdivisions [Q:C…] Wikidata first-level subdivisions (P150)
-;;                      -> sources/wikidata/subdivisions_level1.csv
-;;   wikidata [Q:C…]    Wikidata central administration
-;;                      -> sources/wikidata/central_admin.csv (needs subdivisions)
-;;   academia [Q:C…]    Wikidata universities and research institutes (level
-;;                      central, central-1 or blank) -> sources/wikidata/academia.csv (needs
-;;                      subdivisions; enrich runs it after wikidata)
-;;   ror [C…]           universities per ror.org -> sources/ror/universities.csv
-;;                      (needs subdivisions; candidates, never confirmed)
-;;   sopc [C…]          hosts of the code catalogs and GitHub org websites of
-;;                      swh-sopc-data-sources (SOPC_DIR) -> sources/sopc/hosts.csv
-;;   iana [C…]          IANA ccTLD registry
-;;   cia [C…]           Government section from factbook.json
-;;   un-desa [C…]       UN/DESA national portal + EGDI
-;;
-;; Targeted commands (build):
-;;   aggregate          every host, its HTTPS status and MX -> data/public-sector-domains.csv
-;;   domains            central + central-1 scope -> the match policy table
-;;                      data/public-sector-domains-central+-policy.csv
-;;
-;; Targeted commands (report):
-;;   propose [C…]       score the candidate hosts -> countries/<c>/proposed.csv,
-;;                      then todo
-;;   todo [C…]          proposed.csv minus what is confirmed or excluded since,
-;;                      in the columns of curated.csv -> to_curate.csv (offline)
-;;   summary [C…]       the per-country report -> countries/<c>/summary.md
-;;
-;; Other commands:
-;;   probe-proposed [C…] HTTPS HEAD + MX of the proposed hosts -> data/.db
-;;   wayback DOM…       Wayback Machine CDX harvest of the given roots, merged
-;;                      into sources/harvest/<root>.csv (slow: on demand, for the
-;;                      roots crt.sh leaves empty)
-;;   check [C…]         compile the decision files (C: FRA or FRA_france):
-;;                      exit 1 on a contradiction, WARN on a curated row a
-;;                      registry already lists
-;;   govuk              build UK sub-central list -> GBR sources/govuk/registered.csv
-;;   indegree [C…]      link-graph in-degree (eu-plus-government-scans)
-;;                      -> countries/<c>/sources/linkgraph/indegree.csv
-;;
-;; Environment variables:
-;;   FORCE=1            force-overwrite existing outputs; re-probe every host
-;;                      (probe, mx, probe-roots, probe-proposed)
-;;   MAX_AGE            days: also re-probe the probes older than that, or
-;;                      undated, and fetch only the roots not fetched since
-;;   PARALLEL           # concurrent requests (fetch/probe)
-;;   TIMEOUT            HTTPS request timeout in seconds (probe), default 5s
+;; Four phases (collect, enrich, build, report), each chaining targeted
+;; commands in dependency order; every targeted command writes one kind
+;; of file. scripts/README.org documents the commands, the files and the
+;; environment variables; `bb pipeline help` lists them.
 
 (ns pipeline
   (:require [common :refer :all]
@@ -87,7 +14,6 @@
             [babashka.http-client :as http]
             [babashka.fs :as fs]
             [babashka.process :as proc]
-            [cheshire.core :as json]
             [clojure.string :as str]))
 
 (defn- probes-fn
@@ -137,17 +63,10 @@
     h))
 
 (defn normalize-host
-  "The host of a harvested name or URL: lowercased, wildcard prefix,
-  scheme, path or query, port and trailing dot stripped; nil when what
-  remains is no valid hostname. fetch and wayback normalize what they
-  add; normalize cleans the files after the fact."
+  "The host of a harvested name or URL: strip-url, the wildcard prefix
+  aside; nil when what remains is no valid hostname."
   [s]
-  (let [h (some-> s str/trim str/lower-case
-                  (str/replace #"^\*\." "")
-                  (str/replace #"^https?://" "")
-                  (str/replace #"[/?#].*$" "")
-                  (str/replace #":\d+$" "")
-                  (str/replace #"\.$" ""))]
+  (let [h (some-> (strip-url s) (str/replace #"^\*\." ""))]
     (when (valid-hostname? h) h)))
 
 (defn write-harvest!
@@ -171,66 +90,47 @@
   file a confirmed central or central-1 root would have (ERR and skip
   any other domain). Every existing harvest file when args is empty."
   [args]
-  (if (seq args)
-    (vec (mapcat (fn [d]
-                   (let [d (str/lower-case d)
-                         existing (map str (fs/glob "countries" (str "*/sources/harvest/" d ".csv")))
-                         countries (for [[c domain level] (confirmed-rows)
-                                         :when (and (= domain d) (contains? harvest-levels level))]
-                                     c)]
-                     (cond
-                       (seq existing) existing
-                       (seq countries) (map #(harvest-file % d) countries)
-                       :else (do (err "ERR: '" d "' is no confirmed central or central-1 domain"
-                                      " -- curate it first") []))))
-                 args))
-    (vec (harvest-files))))
+  (if (empty? args)
+    (harvest-files)
+    (vec (for [d (map str/lower-case args)
+               file (or (seq (map str (fs/glob "countries" (str "*/sources/harvest/" d ".csv"))))
+                        (seq (for [[c domain level] (confirmed-rows)
+                                   :when (and (= domain d) (contains? harvest-levels level))]
+                               (harvest-file c d)))
+                        (err "ERR: '" d "' is no confirmed central or central-1 domain"
+                             " -- curate it first"))]
+           file))))
 
 ;; ===========================================================================
 ;;  collect -- fetch / retry (crt.sh)
 ;; ===========================================================================
 
 (defn- crt-hosts
-  "The hosts a crt.sh JSON answer names (one certificate may name
-  several, one per line), normalized and distinct, as a vector; nil
-  when the body does not parse. Pure."
-  [body]
-  (try
-    (->> (json/parse-string body true)
-         (map :name_value)
+  "The hosts a parsed crt.sh answer names (one certificate may name
+  several, one per line), normalized and distinct; nil when the answer
+  is no array. Pure."
+  [answer]
+  (when (sequential? answer)
+    (->> (map :name_value answer)
          (mapcat #(str/split-lines (str %)))
          (keep normalize-host)
-         distinct
-         vec)                           ; realize inside the try: cheshire
-                                        ; parses top-level arrays lazily, so a
-                                        ; truncated crt.sh body would otherwise
-                                        ; throw JsonEOFException downstream
-    (catch Exception _ nil)))
+         distinct)))
 
 (defn fetch-one!
   "Fetch the subdomains of a harvest file's root from crt.sh and merge
-  them, normalized, into the file (crt-hosts).
-  :ok, or :fail with nothing written -- on an unreadable answer, and on
-  an empty one while the file holds no host yet."
+  them into the file (crt-hosts). :ok, or :fail with nothing written --
+  on a failed or unreadable answer, and on an empty one while the file
+  holds no host yet."
   [file]
   (let [domain (harvest-root file)
-        url (str "https://crt.sh/?q=%25." domain "&output=json")
-        body (http-get url {:timeout 120 :retries 1 :accept "application/json"})
-        known (read-harvest file)
-        names (when body (crt-hosts body))]
-    (cond
-      (seq names)
-      (do (add-hosts! file names)
-          (println (str "OK   " domain " (" (count (read-harvest file)) " lignes)"))
+        names  (crt-hosts (http-get-json (str "https://crt.sh/?q=%25." domain "&output=json")
+                                         {:timeout 120 :retries 1}))]
+    (if (or (seq names) (and names (next (read-harvest file))))
+      (do (when (seq names) (add-hosts! file names))
+          (println (str "OK   " domain " (" (count (read-harvest file)) " hosts"
+                        (when (empty? names) ", empty answer") ")"))
           :ok)
-
-      (and names (next known))              ; `[]` (crt.sh timed out?), hosts known
-      (do (println (str "OK   " domain " (empty answer, " (count known) " lignes kept)"))
-          :ok)
-
-      :else
-      (do (println (str "FAIL " domain (cond (nil? body) "" (nil? names) " (unreadable answer)"
-                                             :else " (empty answer)")))
+      (do (println (str "FAIL " domain (when names " (empty answer)")))
           :fail))))
 
 (def ^:private fetch-save-lock
@@ -256,7 +156,7 @@
   (let [files (resolve-harvest-files args)
         due   (set ((probes-fn 'due-fetches) (map harvest-root files)))
         files (if (seq args) files (filter (comp due harvest-root) files))]
-    (bounded-pmap (parallel 4) #(recorded-fetch! fetch-one! %) files)))
+    (bounded-pmap (env-int "PARALLEL" 4) #(recorded-fetch! fetch-one! %) files)))
 
 (defn cmd-fetch [args]
   (if (some #(= :fail (second %)) (fetch-all! args)) 1 0))
@@ -264,51 +164,34 @@
 (defn retry-one!
   "fetch-one! up to three times, with a growing pause: :ok or :fail."
   [file]
-  ;; loop on fetch-one! directly: probing the URL first with a separate
-  ;; http-get would download the (heavy) crt.sh response twice per success
-  (let [domain (harvest-root file)]
-    (loop [attempt 1]
-      (cond
-        (= :ok (fetch-one! file))
-        (do (println (str "  [retry=" attempt "] OK " domain)) :ok)
-
-        (< attempt 3)
+  (loop [attempt 1]
+    (let [outcome (fetch-one! file)]
+      (if (or (= :ok outcome) (= attempt 3))
+        outcome
         (do (Thread/sleep (* attempt 5000))
-            (recur (inc attempt)))
-
-        :else
-        (do (println (str "FAIL " domain " after " attempt " attempts")) :fail)))))
+            (recur (inc attempt)))))))
 
 (defn cmd-retry [args]
   (let [domains (if (seq args) args ((probes-fn 'failed-fetches)))]
     (if (empty? domains)
       (do (err "No failed fetch in data/.db (and no argument provided).") 1)
       (let [files   (resolve-harvest-files (vec domains))
-            results (bounded-pmap (parallel 2) #(recorded-fetch! retry-one! %) files)]
+            results (bounded-pmap (env-int "PARALLEL" 2) #(recorded-fetch! retry-one! %) files)]
         (if (some #(= :fail (second %)) results) 1 0)))))
 
 ;; ===========================================================================
 ;;  collect -- normalize
 ;; ===========================================================================
 
-(defn normalize-harvest-hosts
-  "normalize-host the hosts, dropping those it rejects."
-  [hosts]
-  (keep normalize-host hosts))
-
 (defn split-nested
   "Split the hosts of a harvest root among root and the deeper
-  harvested roots of its country: {root hosts…}, each host under the
-  longest root it sits on (the apex of a deeper root included). Pure."
+  harvested roots of its country (a set): {root hosts…}, each host under
+  the longest root it sits on (the apex of a deeper root included). Pure."
   [root deeper hosts]
-  (let [deeper (sort-by (comp - count) deeper)]
-    (group-by (fn [h]
-                (or (some #(when (or (= h %) (str/ends-with? h (str "." %))) %) deeper)
-                    root))
-              hosts)))
+  (group-by #(or (some deeper (host-suffixes %)) root) hosts))
 
 (defn cmd-normalize
-  "Clean every harvest file (normalize-harvest-hosts) and move each
+  "Clean every harvest file (normalize-host) and move each
   host into the file of its longest harvested root in the country: the
   hacienda.gob.es hosts of gob.es.csv go to hacienda.gob.es.csv."
   [_]
@@ -317,13 +200,11 @@
                 roots (map harvest-root files)]
           file files
           :let [root    (harvest-root file)
-                deeper  (filter #(str/ends-with? % (str "." root)) roots)
+                deeper  (set (filter #(str/ends-with? % (str "." root)) roots))
                 rows    (read-harvest file)
-                by-root (split-nested root deeper (normalize-harvest-hosts rows))
+                by-root (split-nested root deeper (keep normalize-host rows))
                 moved   (dissoc by-root root)]]
-    (doseq [[r rs] moved
-            :let [f (harvest-file c r)]]
-      (write-harvest! f (concat (read-harvest f) rs)))
+    (doseq [[r rs] moved] (add-hosts! (harvest-file c r) rs))
     (write-harvest! file (get by-root root []))
     (println (str "[" root "] " (count rows) " -> " (count (read-harvest file))
                   (when (seq moved)
@@ -355,16 +236,14 @@
           (recur (inc attempt))))))
 
 (defn wayback-hosts
-  "The hosts under root of one CDX page (a JSON array of [original-url]
-  rows, headed by [\"original\"]), apex included; nil when the page is
-  no such array."
+  "The hosts under root of one parsed CDX page (an array of
+  [original-url] rows, headed by [\"original\"]), apex included; nil when
+  the page is no such array."
   [root page]
-  (try
-    (->> (rest (json/parse-string page))
-         (keep (fn [[url]] (normalize-host url)))
-         (filter #(or (= % root) (str/ends-with? % (str "." root))))
-         vec)                               ; realize inside the try
-    (catch Exception _ nil)))
+  (when (sequential? page)
+    (->> (rest page)
+         (keep (comp normalize-host first))
+         (filter #(host-covered? % #{root})))))
 
 (defn wayback-one!
   "Harvest a harvest file's root from the CDX index and merge the hosts
@@ -374,28 +253,19 @@
   (let [root   (harvest-root file)
         params {"url" root "matchType" "domain" "collapse" "urlkey" "pageSize" "100"}
         pages  (some-> (wayback-get (assoc params "showNumPages" "true")) str/trim parse-long)]
-    (if-not pages
-      (do (println (str "FAIL " root " (page count)")) :fail)
-      (loop [page 0 hosts #{}]
-        (let [body       (when (< page pages)
-                           (wayback-get (assoc params "output" "json" "fl" "original" "page" (str page))))
-              page-hosts (when body (wayback-hosts root body))]
-          (if page-hosts
-            (let [hosts (into hosts page-hosts)]
-              (println (str "[" root "] page " (inc page) "/" pages " (" (count hosts) " hosts)"))
-              (when (zero? (mod (inc page) 10)) (add-hosts! file hosts))
-              (recur (inc page) hosts))
-            (do (add-hosts! file hosts)
-                (cond
-                  (= page pages)
-                  (do (println (str "OK   " root " (" pages " pages, " (count (read-harvest file)) " lignes)"))
-                      :ok)
-
-                  body
-                  (do (println (str "FAIL " root " (page " (inc page) "/" pages " unreadable)")) :fail)
-
-                  :else
-                  (do (println (str "FAIL " root " (page " (inc page) "/" pages ")")) :fail)))))))))
+    (loop [page 0 hosts #{}]
+      (let [found (when (and pages (< page pages))
+                    (wayback-hosts root (parse-json (wayback-get (assoc params "output" "json" "fl" "original"
+                                                                        "page" (str page))))))
+            hosts (into hosts found)]
+        (when (and pages (or (nil? found) (zero? (mod (inc page) 10)))) (add-hosts! file hosts))
+        (cond
+          found          (do (println (str "[" root "] page " (inc page) "/" pages " (" (count hosts) " hosts)"))
+                             (recur (inc page) hosts))
+          (= page pages) (do (println (str "OK   " root " (" pages " pages, " (count (read-harvest file)) " hosts)"))
+                             :ok)
+          :else          (do (println (str "FAIL " root " (" (if pages (str "page " (inc page) "/" pages) "page count") ")"))
+                             :fail))))))
 
 (defn cmd-wayback
   "wayback-one! over the given roots, one after the other (the CDX
@@ -411,144 +281,87 @@
         :else                                     0))))
 
 ;; ===========================================================================
-;;  collect -- probe
+;;  probe, mx, probe-roots, probe-proposed -- HTTPS status and MX -> data/.db
 ;; ===========================================================================
+;; The MX is an email signal, never a filter.
 
-(defn probe-one!
-  "HTTPS HEAD of sub: [sub status], status being the HTTP code (\"200\")
-  or a one-line error such as \"ConnectException >
-  UnresolvedAddressException\" (the exception chain and its deepest
-  message)."
-  [sub timeout]
-  (let [resp (try
-               (http/head (str "https://" sub "/")
-                          {:client http-client
-                           :headers {"User-Agent" ua}
-                           :throw false
-                           :timeout (* timeout 1000)})
-               (catch Exception e
-                 (let [chain (take-while some? (iterate #(.getCause ^Throwable %) e))
-                       cls   (str/join " > " (distinct (map #(.getSimpleName (class %)) chain)))
-                       msg   (->> chain (map #(single-line (.getMessage %))) (remove str/blank?) last)]
-                   {:err (if msg (str cls ": " msg) cls)})))
-        code (some-> resp :status str)
-        status (cond
-                 (and code (not (#{"0" "000"} code))) code
-                 (:err resp)                          (:err resp)
-                 :else                                 "unknown error")]
-    [sub status]))
-
-(defn- blank-hosts
-  "Hosts of a {host [http_status mx]} map whose column idx (0 = HTTPS
-  status, 1 = MX) is blank or, with MAX_AGE, stale; every host with
-  FORCE=1."
-  [probes idx]
-  (let [stale? (probes-fn 'stale?)]
-    (for [[h v] probes :when (or force? (str/blank? (nth v idx)) (stale? h idx))] h)))
-
-(defn- save-probes!
-  "Store column idx of a {host [http_status mx]} map for hosts in data/.db."
-  [probes idx hosts]
-  ((probes-fn 'save!) idx (into {} (for [h hosts] [h (get-in probes [h idx])]))))
-
-(defn- fill-hosts!
-  "Fill column idx of a {host [http_status mx]} map with (lookup host)
-  for hosts, conc lookups at a time."
-  [probes idx lookup conc hosts]
-  (reduce (fn [m [h v]] (assoc-in m [h idx] v))
-          probes
-          (bounded-pmap conc (fn [h] [h (lookup h)]) hosts)))
-
-(defn- with-mx-count [hosts probes]
-  (count (remove #(#{"" "none" "dig error"} (second (get probes %))) hosts)))
-
-(defn probe-domain!
-  "Probe the hosts of a harvest file without an HTTPS status and store
-  the results in data/.db."
-  [file timeout]
-  (when (fs/exists? file)
-    (let [root-name (harvest-root file)
-          probes    ((probes-fn 'probes-of) (read-harvest file))
-          todo      (blank-hosts probes 0)]
-      (if (empty? todo)
-        (println (str "[" root-name "] no unprobed host"))
-        (do (println (str "[" root-name "] " (count todo) " subdomains to probe"))
-            (save-probes! (fill-hosts! probes 0 #(second (probe-one! % timeout)) (parallel 50) todo)
-                          0 todo))))))
-
-(defn cmd-probe
-  "probe-domain! over the harvest files of args (every one when empty)."
-  [args]
-  (let [timeout (env-int "TIMEOUT" 5)]
-    (doseq [f (resolve-harvest-files args)] (probe-domain! f timeout))))
-
-;; ===========================================================================
-;;  collect -- mx (email signal, never a filter)
-;; ===========================================================================
+(defn https-status
+  "The status code of an HTTPS HEAD of host (\"200\"), or a one-line
+  error such as \"ConnectException > UnresolvedAddressException\" (the
+  exception chain and its deepest message). The :timeout of the client
+  stops at the headers: a server that never ends its response would
+  block the run, hence the deref, which gives up after twice as long."
+  [host]
+  (try
+    (let [timeout (* 1000 (env-int "TIMEOUT" 5))
+          request (future (http/head (str "https://" host "/")
+                                     {:client http-client
+                                      :headers {"User-Agent" ua}
+                                      :throw false
+                                      :timeout timeout}))
+          answer  (deref request (* 2 timeout) nil)]
+      (when-not answer (future-cancel request))
+      (if answer (str (:status answer)) "HttpTimeoutException: request timed out"))
+    (catch Exception e
+      (let [chain (take-while some? (iterate #(.getCause ^Throwable %) (or (.getCause e) e)))
+            cls   (str/join " > " (distinct (map #(.getSimpleName (class %)) chain)))
+            msg   (->> chain (map #(single-line (.getMessage %))) (remove str/blank?) last)]
+        (str cls (when msg (str ": " msg)))))))
 
 (defn mx-lookup
   "MX records of a host via dig, as one line (\"prio host; …\"), \"none\"
-  without MX, \"dig error\" on failure."
+  without MX, \"dig error\" on failure: dig exits with 0 on a SERVFAIL
+  too, only the DNS status tells that there is no MX."
   [host]
-  (let [{:keys [out exit]}
-        (try (proc/sh "dig" "+short" "+time=2" "+tries=1" "MX" host)
-             (catch Exception e {:exit 1 :out (.getSimpleName (class e))}))
-        ;; `dig +short MX` on a CNAME host prints the CNAME chain too; keep only
-        ;; genuine MX answers, which have the "<priority> <host>" shape.
-        lines (->> (str/split-lines (str out))
-                   (map str/trim)
-                   (filter #(re-matches #"\d+\s+\S+" %)))]
+  (let [out (:out (try (proc/sh "dig" "+time=5" "+tries=1" "MX" host) (catch Exception _ nil)))
+        mxs (map second (re-seq #"(?m)^[^;].*\sIN\s+MX\s+(\d+\s+\S+)$" (str out)))]
     (cond
-      (not (zero? (or exit 1))) "dig error"
-      (seq lines)               (single-line (str/join "; " lines))
-      :else                     "none")))
+      (not (re-find #"status: (?:NOERROR|NXDOMAIN)" (str out))) "dig error"
+      (seq mxs) (single-line (str/join "; " mxs))
+      :else     "none")))
 
-(defn mx-domain!
-  "Look up the MX of the hosts of a harvest file without one and store
-  them in data/.db."
-  [file conc]
-  (let [root-name (harvest-root file)
-        probes    ((probes-fn 'probes-of) (read-harvest file))
-        todo      (blank-hosts probes 1)]
-    (if (empty? todo)
-      (println (str "[" root-name "] mx: nothing to look up"))
-      (let [filled (fill-hosts! probes 1 mx-lookup conc todo)]
-        (save-probes! filled 1 todo)
-        (println (str "[" root-name "] mx: " (count todo) " looked up ("
-                      (with-mx-count todo filled) " with MX)"))))))
+(def ^:private probe-kinds
+  "{kind [index-in-probes.clj lookup label success-pattern]}."
+  {:https [0 https-status "HTTPS" #"[23]\d\d"]
+   :mx    [1 mx-lookup    "MX"    #"\d.*"]})
 
-(defn cmd-mx
-  "mx-domain! over the harvest files of args (every one when empty)."
+(defn- probe-hosts!
+  "Run the probes of kinds on the hosts due for them
+  (probes/due-hosts) and store the results in data/.db. Few at a time:
+  the hosts of a file share their name servers, which fail under load."
+  [label hosts & kinds]
+  (doseq [kind kinds
+          :let [[idx lookup what success] (probe-kinds kind)
+                found (into {} (bounded-pmap (env-int "PARALLEL" 6) (juxt identity lookup)
+                                             ((probes-fn 'due-hosts) idx hosts)))]]
+    ((probes-fn 'save!) idx found)
+    (println (str "[" label "] " what ": " (count found) " probed, "
+                  (count (filter #(re-matches success %) (vals found))) " with an answer"))))
+
+(defn- probe-harvests!
+  "probe-hosts! over the harvest files of args (every one when empty)."
+  [kind args]
+  (doseq [f (resolve-harvest-files args)] (probe-hosts! (harvest-root f) (read-harvest f) kind)))
+
+(defn cmd-probe [args] (probe-harvests! :https args))
+(defn cmd-mx [args] (probe-harvests! :mx args))
+
+(defn cmd-probe-roots
+  "Both probes on the confirmed roots without a harvest file."
   [args]
-  (let [conc (parallel 50)]
-    (doseq [f (resolve-harvest-files args)] (mx-domain! f conc))))
+  (iter-countries #(probe-hosts! (str % " roots") (unharvested-roots %) :https :mx) args))
 
-;; ===========================================================================
-;;  collect -- probe-roots (the confirmed roots without a harvest file)
-;; ===========================================================================
-;; Same shape as probe-proposed: country-scoped, both probes at once.
+(defn- read-proposed
+  "The [domain level] rows of countries/<c>/proposed.csv."
+  [country-dir]
+  (for [[d level] (rest (read-csv-raw (str "countries/" country-dir "/proposed.csv")))
+        :when (valid-hostname? d)]
+    [d (or level "")]))
 
-(defn probe-roots!
-  "Probe (HTTPS HEAD, MX) the unharvested roots of a country lacking
-  either probe and store the results in data/.db."
-  [country-dir timeout conc]
-  (let [probes    ((probes-fn 'probes-of) (unharvested-roots country-dir))
-        todo-http (blank-hosts probes 0)
-        todo-mx   (blank-hosts probes 1)]
-    (when (or (seq todo-http) (seq todo-mx))
-      (let [filled (-> probes
-                       (fill-hosts! 0 #(second (probe-one! % timeout)) conc todo-http)
-                       (fill-hosts! 1 mx-lookup conc todo-mx))]
-        (save-probes! filled 0 todo-http)
-        (save-probes! filled 1 todo-mx)
-        (println (str "[" country-dir "] roots: " (count todo-http) " probed, "
-                      (count todo-mx) " MX looked up ("
-                      (with-mx-count todo-mx filled) " with MX)"))))))
-
-(defn cmd-probe-roots [args]
-  (let [timeout (env-int "TIMEOUT" 5)
-        conc    (parallel 50)]
-    (iter-countries #(probe-roots! % timeout conc) args)))
+(defn cmd-probe-proposed
+  "Both probes on the hosts of proposed.csv."
+  [args]
+  (iter-countries #(probe-hosts! (str % " proposed") (map first (read-proposed %)) :https :mx) args))
 
 ;; ===========================================================================
 ;;  build -- aggregate
@@ -560,69 +373,44 @@
   harvest files, each once with its longest parent, plus the
   unharvested roots."
   [country-dir]
-  (let [harvested (->> (for [file (harvest-files country-dir)
-                             :let [parent (harvest-root file)]
-                             sub (read-harvest file)]
-                         [sub parent])
-                       (sort-by #(- (count (second %))))
-                       (reduce (fn [m [sub parent]] (update m sub #(or % parent))) {}))
-        roots     (for [d (unharvested-roots country-dir)
-                        :when (not (harvested d))]
-                    [d d])]
-    (sort-by first (concat harvested roots))))
+  (let [harvested (for [file (harvest-files country-dir)
+                        sub  (read-harvest file)]
+                    [sub (harvest-root file)])]
+    (sort-by first (index-first (concat (sort-by #(- (count (second %))) harvested)
+                                        (for [d (unharvested-roots country-dir)] [d d]))))))
+
+(defn- un-entity?
+  "False for the non-UN entities (Taiwan, Kosovo), kept out of the
+  UN-facing files of data/."
+  [country-dir]
+  (not= "non_un" (government-field country-dir "un_status")))
 
 (def public-sector-file "data/public-sector-domains.csv")
 (def policy-file        "data/public-sector-domains-central+-policy.csv")
 
-(defn cmd-aggregate [_]
+(defn cmd-aggregate
+  "Write data/public-sector-domains.csv: every harvested host and the
+  apex of every harvest root, whatever its probes -- it existed in DNS
+  at least once (it appeared in a source like crt.sh) or is a confirmed
+  root. http_status and mx are the last probes of data/.db, blank when
+  not probed yet."
+  [_]
   (if-not (fs/exists? "data/.db")
     ;; without the probes, every http_status and mx would be blanked
     (do (err "ERR: no data/.db: run bb pipeline collect first") 1)
-    (let [un-by-country (build-un-status-map)
-          probes        ((probes-fn 'all-probes))
-          ;; data/public-sector-domains.csv -- every harvested host (root apex AND
-          ;; subdomains) plus the apex of every harvest root, regardless of
-          ;; HTTP/MX. Inclusion criterion: the host existed in DNS at least once
-          ;; (it appeared in a source like crt.sh) or is a confirmed root.
-          ;; http_status and mx are the last probes of data/.db, blank when
-          ;; not probed yet.
-          rows (->> (country-dirs)
-                    (mapcat (fn [country]
-                              (let [un (get un-by-country country "member")]
-                                ;; UN-facing output: keep UN members and observers
-                                ;; only, never non-UN entities (Taiwan, Kosovo).
-                                (when (not= un "non_un")
-                                  (for [[sub parent] (country-hosts country)
-                                        :let [[status mx] (get probes sub ["" ""])]]
-                                    [sub parent country un status mx])))))
-                    (sort-by first))]
+    (let [probes ((probes-fn 'all-probes))
+          rows   (sort-by first
+                          (for [c (country-dirs)
+                                :when (un-entity? c)
+                                [sub parent] (country-hosts c)]
+                            (into [sub parent c (or (government-field c "un_status") "member")]
+                                  (get probes sub ["" ""]))))
+          counts (frequencies (map #(nth % 3) rows))]
       (write-csv-file public-sector-file
                       ["subdomain" "parent_domain" "country" "un_status" "http_status" "mx"]
                       rows)
-      (let [counts (frequencies (map #(nth % 3) rows))]
-        (println (str "Wrote " public-sector-file " (" (count rows) " hosts)"))
-        (println (str "  UN members: " (get counts "member" 0)
-                      " ; observers: " (get counts "observer" 0)))))))
-
-(defn- central-roots
-  "#{[country root]} of the confirmed central domains with their
-  subdomains: a root ending in ! already keeps its subtree out."
-  []
-  (set (for [[c d level _ subtree?] (confirmed-rows) :when (and (= level "central") subtree?)]
-         [c d])))
-
-(defn- labels-under-central
-  "{[country root] #{label…}} of the [country hostname] pairs sitting
-  directly under a confirmed central root of their country
-  (sp.gov.br -> {[BRA gov.br] #{\"sp\"}})."
-  [pairs]
-  (let [central (central-roots)]
-    (reduce (fn [m [c d]]
-              (let [[_ label root] (re-matches #"([a-z0-9-]+)\.(.+)" d)]
-                (if (and root (contains? central [c root]))
-                  (update m [c root] (fnil conj #{}) label)
-                  m)))
-            {} pairs)))
+      (println (str "Wrote " public-sector-file " (" (count rows) " hosts; UN members: "
+                    (get counts "member" 0) ", observers: " (get counts "observer" 0) ")")))))
 
 (def excluded-domains
   "{country_dir #{domain…}} of every countries/<c>/excluded.csv."
@@ -630,18 +418,25 @@
 
 (defn local-labels
   "{[country root] #{label…}} of the confirmed local domains and the
-  excluded hostnames sitting directly under a confirmed central root:
-  the exclude rows of the policy table."
+  excluded hostnames sitting directly under a confirmed central root
+  (abingdon.gov.uk -> {[GBR gov.uk] #{\"abingdon\"}}): the exclude rows
+  of the policy table. A root ending in ! already keeps its subtree out."
   []
-  (labels-under-central (concat (for [[c d level] (confirmed-rows) :when (= level "local")] [c d])
-                                (for [[c ds] @excluded-domains, d ds] [c d]))))
+  (let [central (set (for [[c d level _ subtree?] (confirmed-rows) :when (and (= level "central") subtree?)]
+                       [c d]))]
+    (reduce (fn [m [c d]]
+              (let [[label root] (str/split d #"\." 2)]
+                (cond-> m (central [c root]) (update [c root] (fnil conj #{}) label))))
+            {}
+            (concat (for [[c d level] (confirmed-rows) :when (= level "local")] [c d])
+                    (for [[c ds] @excluded-domains, d ds] [c d])))))
 
 ;; ===========================================================================
 ;;  report -- propose (score the candidate hosts)
 ;; ===========================================================================
 ;; Reads the enrichment sources (wikidata, un-desa, iana, cia), the
-;; link graph (indegree), the official directories (bb directories) and
-;; the probes of probe-proposed.
+;; link graph (indegree) and the official directories (bb directories),
+;; not the probes.
 
 (def gov-pattern
   #"(?i)(?:^|\.)(?:gov|bund|govt|gouv|governo|gobierno|kormany|hallinto|riksdag|presidencia|presidence|parlement|parlamento|parliament|admin)(?:\.|$)")
@@ -673,90 +468,47 @@
          (filter #(>= (count %) 12))
          (map str/lower-case))))
 
-(defn read-collected-cache
-  "{country_dir [host…]} of data/public-sector-domains.csv; nil when absent."
-  []
-  (when (fs/exists? public-sector-file)
-    (->> (rest (read-csv-raw public-sector-file))
-         (group-by #(nth % 2))
-         (reduce-kv (fn [m k v] (assoc m k (mapv first v))) {}))))
-
-(defn collected-at-or-under?
-  "True when a collected host is host or sits under it."
-  [host collected]
-  (some (fn [s] (or (= s host) (str/ends-with? s (str "." host)))) collected))
-
 (defn score-candidate
   "Score a candidate host from 0 to 10 (the points are in
-  scripts/README.org). Keys: :host, :wd-count, :label, :fb-phrases,
-  :un-portal-host, :cctld-primary (no dot), :indegree (nil when
-  unknown), :directory-listed?, :ror-listed?, :sopc-listed?,
-  :subdiv-penalty? (default true; false for a host known as
-  subnational)."
-  [{:keys [host wd-count label fb-phrases un-portal-host cctld-primary
-           indegree directory-listed? ror-listed? sopc-listed? subdiv-penalty?]
-    :or {subdiv-penalty? true}}]
-  (let [label (or label "")
-        un?           (= host un-portal-host)
-        on-cctld?     (and cctld-primary
-                           (or (= host cctld-primary)
-                               (str/ends-with? host (str "." cctld-primary))))
-        gov-host?     (boolean (re-find gov-pattern host))
-        fb-match?     (and (seq fb-phrases) (seq label)
-                           (let [lc (str/lower-case label)]
-                             (boolean (some #(str/includes? lc %) fb-phrases))))
-        subdivision?  (and (seq label) (boolean (re-find subdiv-pattern label)))
-        many-no-fed?  (and (>= wd-count 3) (seq label)
-                           (not (re-find federal-pattern label)))
-        ;; 20+ distinct linking government domains is evidence as strong as
-        ;; the UN/DESA portal declaration; scaled down to +3 at the
-        ;; indegree/linkgraph-min-indegree floor.
-        lg-points     (cond (nil? indegree)                       0
-                            (>= indegree 20)                      6
-                            (>= indegree 10)                      5
-                            (>= indegree 5)                       4
-                            (>= indegree indegree/linkgraph-min-indegree)  3
-                            :else                                 0)
-        score (+ (if un?          5 0)
-                 (* 3 (min 2 (max 0 wd-count)))
-                 lg-points
-                 ;; an official-directory listing is authoritative on the
-                 ;; body's existence but silent on its level
-                 (if directory-listed? 4 0)
-                 ;; ROR names a university but says nothing of its sector
-                 (if ror-listed?  2 0)
-                 ;; the body publishes code: public, level unknown
-                 (if sopc-listed? 3 0)
-                 (if on-cctld?    1 0)
-                 (if gov-host?    1 0)
-                 (if fb-match?    2 0)
-                 (if (and subdiv-penalty? subdivision?) -5 0)
-                 (if (and subdiv-penalty? many-no-fed?) -5 0))]
-    (-> score (max 0) (min 10))))
-
-(defn- level1-label?
-  "Does the label name one of the country's first-level subdivisions?"
-  [level1-pattern label]
-  (boolean (and level1-pattern (seq label) (re-find level1-pattern label))))
+  scripts/README.org): :indegree is nil when unknown or below
+  indegree/linkgraph-min-indegree, :cctld has no dot, :subnational?
+  spares a host known as such the penalties, which catch entities
+  *pretending* central."
+  [{:keys [host wd-count label fb-phrases un-portal? cctld indegree
+           directory? ror? sopc? subnational?]}]
+  (cond-> (* 3 (min 2 wd-count))
+    un-portal?  (+ 5)
+    ;; 20+ linking government domains: as strong as the UN/DESA portal
+    indegree    (+ (cond (>= indegree 20) 6, (>= indegree 10) 5, (>= indegree 5) 4, :else 3))
+    ;; authoritative on the body's existence but silent on its level
+    directory?  (+ 4)
+    ;; ROR names a university but says nothing of its sector
+    ror?        (+ 2)
+    ;; the body publishes code: public, level unknown
+    sopc?       (+ 3)
+    (and cctld (host-covered? host #{cctld}))                          (+ 1)
+    (re-find gov-pattern host)                                         (+ 1)
+    (some #(str/includes? (str/lower-case label) %) fb-phrases)        (+ 2)
+    (and (not subnational?) (re-find subdiv-pattern label))            (- 5)
+    (and (not subnational?) (>= wd-count 3) (seq label)
+         (not (re-find federal-pattern label)))                        (- 5)
+    true        (-> (max 0) (min 10))))
 
 (defn- candidate-level
   "Level of a candidate host: its Wikidata levels first, then the
   level ror gave it, then its label (subdiv-pattern means local, a
   first-level subdivision name means central-1). Blank when unknown."
   [{:keys [wd-by-host ror-by-host level1-pattern]} h label]
-  (let [wd-levels (disj (get-in wd-by-host [h :levels] #{}) "")
-        ror-level (not-empty (get-in ror-by-host [h :level]))]
+  (let [wd-level? (get-in wd-by-host [h :levels] #{})
+        ror-level (get-in ror-by-host [h "level"])
+        lower     #(if (and level1-pattern (re-find level1-pattern label)) "central-1" "local")]
     (cond
-      (contains? wd-levels "central")   "central"
-      (contains? wd-levels "central-1") "central-1"
-      (contains? wd-levels "local")     (if (level1-label? level1-pattern label)
-                                          "central-1" "local")
-      ror-level                         ror-level
-      (and (seq label)
-           (re-find subdiv-pattern label)) (if (level1-label? level1-pattern
-                                                              label)
-                                             "central-1" "local")
-      :else "")))
+      (wd-level? "central")           "central"
+      (wd-level? "central-1")         "central-1"
+      (wd-level? "local")             (lower)
+      (not (str/blank? ror-level))    ror-level
+      (re-find subdiv-pattern label)  (lower)
+      :else                           "")))
 
 (defn- candidate-row
   "One [domain score sources name level] row of host from a
@@ -767,24 +519,20 @@
    h]
   (let [{:keys [cnt labels] :or {cnt 0 labels []}} (get wd-by-host h)
         ac-cnt (get-in ac-by-host [h :cnt] 0)
-        un? (= h un-portal-host)
-        linked-n (get lg-by-host h)
-        dir-info (get dir-by-host h)
-        ror-info (get ror-by-host h)
+        un?       (= h un-portal-host)
+        linked-n  (get lg-by-host h)
+        dir-info  (get dir-by-host h)
+        ror-info  (get ror-by-host h)
         sopc-info (get sopc-by-host h)
-        label (cond-> (str/join " | " labels)
-                un? (str (when (seq labels) " | ")
-                         "UN/DESA national portal"))
-        ;; hints for the manual validation pass when the directory or the
-        ;; link graph is all we know
-        label (cond
-                (not (str/blank? label)) label
-                (seq (:evidence dir-info)) (:evidence dir-info)
-                (seq (:label ror-info)) (:label ror-info)
-                (seq (:evidence sopc-info)) (:evidence sopc-info)
-                linked-n (str "Linked from " linked-n
-                              " public-sector domains")
-                :else label)
+        ;; past the Wikidata labels, hints for the curation when another
+        ;; source is all we know
+        label (or (some not-empty
+                        [(str/join " | " (cond-> labels un? (conj "UN/DESA national portal")))
+                         (get dir-info "evidence")
+                         (get ror-info "label")
+                         (get sopc-info "evidence")])
+                  (when linked-n (str "Linked from " linked-n " public-sector domains"))
+                  "")
         ;; each source once: the Wikidata mention count is in the score
         sources (cond-> []
                   un?                (conj "un_desa")
@@ -796,38 +544,21 @@
                   sopc-info          (conj "sopc"))
         level (candidate-level ctx h label)
         score (score-candidate
-                {:host h :wd-count cnt :label label
-                 :fb-phrases fb-phrases
-                 :un-portal-host un-portal-host
-                 :cctld-primary cctld-primary
-                 :indegree linked-n
-                 :directory-listed? (some? dir-info)
-                 :ror-listed? (some? ror-info)
-                 :sopc-listed? (some? sopc-info)
-                 ;; the anti-subnational penalties catch entities
-                 ;; *pretending* central
-                 :subdiv-penalty?
-                 (not (contains? #{"local" "central-1"} level))})]
+                {:host h :wd-count cnt :label label :fb-phrases fb-phrases
+                 :un-portal? un? :cctld cctld-primary :indegree linked-n
+                 :directory? dir-info :ror? ror-info :sopc? sopc-info
+                 :subnational? (contains? #{"local" "central-1"} level)})]
     [h score (str/join ";" sources) label level]))
 
 (defn wikidata-by-host
   "{host {:cnt n :labels [..] :levels #{..}}} of the rows of a
   wikidata/central_admin.csv (type,label,website,hostname,level)."
   [rows]
-  (reduce (fn [m row]
-            (let [host  (nth row 3 nil)
-                  label (nth row 1 nil)
-                  level (str/trim (or (nth row 4 nil) ""))]
-              (if (str/blank? host)
-                m
-                (-> m
-                    (update-in [host :cnt] (fnil inc 0))
-                    (update-in [host :labels]
-                               (fn [ls]
-                                 (let [ls (or ls [])]
-                                   (if (some #{label} ls) ls (conj ls label)))))
-                    (update-in [host :levels] (fnil conj #{}) level)))))
-          {} rows))
+  (update-vals (group-by #(nth % 3) (remove #(str/blank? (nth % 3 nil)) rows))
+               (fn [rows]
+                 {:cnt    (count rows)
+                  :labels (vec (distinct (map second rows)))
+                  :levels (set (map #(str/trim (nth % 4 "")) rows))})))
 
 (defn load-candidate-ctx
   "What propose-candidates needs for a country: its Wikidata mentions
@@ -836,30 +567,27 @@
   subdivision labels, the confirmed domains of every country and its
   excluded ones."
   [country-dir]
-  (let [src #(country-src country-dir %1 %2)
-        rows-of   #(rest (read-csv-raw (src "wikidata" %)))
-        ac-rows   (rows-of "academia.csv")
-        sub-path  (src "wikidata" "subdivisions_level1.csv")]
-    {:wd-by-host     (wikidata-by-host (concat (rows-of "central_admin.csv") ac-rows))
+  (let [src     #(country-src country-dir %1 %2)
+        wd-rows #(rest (read-csv-raw (src "wikidata" %)))
+        ac-rows (wd-rows "academia.csv")
+        ;; a file may list a host twice (two labels): the first row
+        ;; wins, and universities.csv sorts the best level first
+        by-host (fn [source file]
+                  (index-first (map (juxt #(get % "hostname") identity) (read-csv-file (src source file)))))]
+    {:wd-by-host     (wikidata-by-host (concat (wd-rows "central_admin.csv") ac-rows))
      :ac-by-host     (wikidata-by-host ac-rows)
-     :lg-by-host     (into {} (for [{:strs [hostname indegree]} (read-csv-file (src "linkgraph" "indegree.csv"))
-                                    :let [n (parse-long (or indegree ""))]
+     :lg-by-host     (into {} (for [[h row] (by-host "linkgraph" "indegree.csv")
+                                    :let [n (parse-long (get row "indegree" ""))]
                                     :when (and n (>= n indegree/linkgraph-min-indegree))]
-                                [hostname n]))
-     ;; both files may list a host twice (two labels): the first row
-     ;; wins, and universities.csv sorts the best level first
-     :dir-by-host    (index-first (for [{:strs [hostname evidence]} (read-csv-file (src "directory" "orgs.csv"))]
-                                    [hostname {:evidence (or evidence "")}]))
-     :ror-by-host    (index-first (for [{:strs [hostname label level]} (read-csv-file (src "ror" "universities.csv"))]
-                                    [hostname {:label (or label "") :level (or level "")}]))
-     :sopc-by-host   (index-first (for [{:strs [hostname evidence]} (read-csv-file (src "sopc" "hosts.csv"))]
-                                    [hostname {:evidence (or evidence "")}]))
+                                [h n]))
+     :dir-by-host    (by-host "directory" "orgs.csv")
+     :ror-by-host    (by-host "ror" "universities.csv")
+     :sopc-by-host   (by-host "sopc" "hosts.csv")
      :un-portal-host (extract-host (table-field "un_desa" country-dir "national_portal"))
      :fb-phrases     (extract-factbook-phrases (table-field "cia_factbook" country-dir "judicial_highest_courts"))
      :cctld-primary  (not-empty (str/replace (table-field "iana" country-dir "cctld") #"^\." ""))
-     :level1-pattern (when (fs/exists? sub-path)
-                       (level1-pattern (map second (rest (read-csv-raw sub-path)))))
-     :known          (decided-domains)
+     :level1-pattern (level1-pattern (map second (read-subdivisions country-dir)))
+     :known          @decided-domains
      :excluded       (get @excluded-domains country-dir #{})}))
 
 (def parent-min-hosts
@@ -901,15 +629,10 @@
   candidate-row, local ones dropped, plus the parent-rows over them.
   [domain score sources name level] rows, best scores first. Pure."
   [{:keys [wd-by-host lg-by-host dir-by-host ror-by-host sopc-by-host un-portal-host known excluded] :as ctx}]
-  (let [rows (->> (cond-> (-> (set (keys wd-by-host))
-                              (into (keys lg-by-host))
-                              (into (keys dir-by-host))
-                              (into (keys ror-by-host))
-                              (into (keys sopc-by-host)))
-                    un-portal-host (conj un-portal-host))
+  (let [rows (->> (into #{un-portal-host}
+                        (mapcat keys [wd-by-host lg-by-host dir-by-host ror-by-host sopc-by-host]))
                   (filter valid-hostname?)
-                  (remove #(host-covered? % known))
-                  (remove #(host-covered? % excluded))
+                  (remove #(or (host-covered? % known) (host-covered? % excluded)))
                   (map #(candidate-row ctx %))
                   (remove #(= "local" (nth % 4))))]
     (sort-by (juxt #(- (nth % 1)) first)
@@ -930,10 +653,9 @@
     (->> rows
          (map (fn [[d :as row]]
                 (let [p (parent-domain d)]
-                  (if-not (fold? p)
-                    row
-                    (let [hosts (groups p)]
-                      [p (most-frequent-level (map second hosts))])))))
+                  (if (fold? p)
+                    [p (most-frequent-level (map second (groups p)))]
+                    row))))
          distinct)))
 
 (defn- fold-name
@@ -978,22 +700,17 @@
   Offline: refreshes the list after a curation, proposed.csv untouched."
   [country-dir]
   (let [out     (str "countries/" country-dir "/to_curate.csv")
-        decided (into (decided-domains) (map first (read-excluded country-dir)))
-        open    (for [[d level] (rest (read-csv-raw (str "countries/" country-dir "/proposed.csv")))
-                      :when (and (valid-hostname? d) (not (host-covered? d decided)))]
-                  [d (or level "")])
-        sub-path (country-src country-dir "wikidata" "subdivisions_level1.csv")
+        decided (into @decided-domains (map first (read-excluded country-dir)))
+        open    (remove #(host-covered? (first %) decided) (read-proposed country-dir))
         mixed   (mixed-root-rows (update-vals (get (mixed-roots) country-dir) :label-rules)
-                                 #(for [[h] (some->> (butlast (host-suffixes %))
-                                                     (map (partial harvest-file country-dir))
-                                                     (filter fs/exists?)
-                                                     first
-                                                     read-csv-raw
-                                                     rest)
-                                        :when (valid-hostname? h)]
-                                    h)
+                                 #(some->> (butlast (host-suffixes %))
+                                           (map (partial harvest-file country-dir))
+                                           (filter fs/exists?)
+                                           first
+                                           read-harvest
+                                           (filter valid-hostname?))
                                  decided
-                                 (map second (rest (read-csv-raw sub-path))))
+                                 (map second (read-subdivisions country-dir)))
         rows    (concat (fold-todo-rows open) mixed)]
     (write-csv-file out ["domain" "level"] rows)
     (println (str "=== " country-dir " -> " out " (" (count rows) " to curate)"))))
@@ -1014,269 +731,162 @@
 
 (defn cmd-propose [args] (iter-countries propose-country! args))
 
-(defn probe-proposed!
-  "Probe (HTTPS HEAD, MX) the hosts of proposed.csv lacking either
-  probe and store the results in data/.db."
-  [country-dir timeout conc]
-  (let [hosts  (for [[h] (rest (read-csv-raw (str "countries/" country-dir "/proposed.csv")))
-                     :when (valid-hostname? h)]
-                 h)
-        probes ((probes-fn 'probes-of) hosts)
-        todo-http (blank-hosts probes 0)
-        todo-mx   (blank-hosts probes 1)]
-    (if (and (empty? todo-http) (empty? todo-mx))
-      (println (str "[" country-dir "] proposed: nothing to probe"))
-      (let [filled (-> probes
-                       (fill-hosts! 0 #(second (probe-one! % timeout)) conc todo-http)
-                       (fill-hosts! 1 mx-lookup conc todo-mx))]
-        (save-probes! filled 0 todo-http)
-        (save-probes! filled 1 todo-mx)
-        (println (str "[" country-dir "] proposed: " (count todo-http) " probed, "
-                      (count todo-mx) " MX looked up ("
-                      (count (filter #(re-matches #"[23]\d\d" (first (get filled %))) todo-http))
-                      " reachable, " (with-mx-count todo-mx filled) " with MX)"))))))
-
-(defn cmd-probe-proposed [args]
-  (let [timeout (env-int "TIMEOUT" 5)
-        conc    (parallel 50)]
-    (iter-countries #(probe-proposed! % timeout conc) args)))
-
 ;; ===========================================================================
 ;;  report -- summary (the per-country report)
 ;; ===========================================================================
 ;; Reads proposed.csv (propose), data/public-sector-domains.csv
 ;; (aggregate) and the country metadata of data/sources/ (enrich).
 
-(defn- section-overview [{:keys [un-st cctld manager un-rank fb-govtype
-                                  fb-capital n-collected]}]
-  (println "## Overview")
-  (println)
-  (case un-st
-    "member"   (println "- UN status: **Member State**")
-    "observer" (println "- UN status: **Observer State** (include as observer, not as member)")
-    "non_un"   (println "- UN status: **Not recognised by the UN** (exclude from UN-facing report)")
-    nil)
-  (when cctld     (println (str "- ccTLD: `" cctld "` (manager: " (or manager "?") ")")))
-  (when un-rank   (println (str "- UN/DESA EGDI: " un-rank)))
-  (when fb-govtype (println (str "- Government type: " fb-govtype)))
-  (when fb-capital (println (str "- Capital: " fb-capital)))
-  (println (str "- Hosts collected: " n-collected))
+(defn- section
+  "Print a section of summary.md: its title, then its lines, the nil
+  ones left out."
+  [title & lines]
+  (println (str "## " title "\n"))
+  (run! println (remove nil? lines))
   (println))
 
 (defn- section-un-portal [country-dir un-portal collected]
-  (when un-portal
-    (println "## UN/DESA national portal")
-    (println)
-    (let [host (extract-host un-portal)]
-      (println (str "- Declared: [" un-portal "](" un-portal ") (host `" host "`)"))
-      (if (collected-at-or-under? host collected)
-        (println "- ✅ Covered by collected domains")
-        ;; the nearest harvested root above host (gov.bd for
-        ;; bangladesh.gov.bd), else its registrable domain for the message
-        (let [harvested (some #(when (fs/exists? (harvest-file country-dir %)) %)
-                              (butlast (host-suffixes host)))
-              parent    (or harvested (parent-domain host))]
-          (if harvested
-            (println (str "- ⚠️ Exact hostname not collected, but `" parent "` is harvested (to be probed)"))
-            (println (str "- ⚠️ ABSENT -- neither `" host "` covered nor `countries/" country-dir "/sources/harvest/" (or parent host) ".csv` present"))))))
-    (println)))
-
-(defn- section-registries
-  "The authoritative registries of the country: their domains are
-  confirmed without curation."
-  [country-dir]
-  (when-let [rs (seq (registries country-dir))]
-    (println "## Authoritative registries")
-    (println)
-    (println "Their domains are confirmed as they are, without curation:")
-    (println)
-    (doseq [r rs]
-      (println (str "- `" r "`: `" (registered-file country-dir r) "`")))
-    (println)))
-
-(defn- section-factbook [{:keys [fb-chief fb-head fb-courts]}]
-  (when (or fb-courts fb-chief)
-    (println "## Institutions named by CIA Factbook")
-    (println)
-    (when fb-chief  (println (str "- Chief of state: " fb-chief)))
-    (when fb-head   (println (str "- Head of government: " fb-head)))
-    (when fb-courts (println (str "- Highest courts: " fb-courts)))
-    (println)
-    (println "(institution names usable as seeds for further research)")
-    (println)))
+  (let [host (extract-host un-portal)]
+    (section "UN/DESA national portal"
+             (str "- Declared: [" un-portal "](" un-portal ") (host `" host "`)")
+             (if (some #(host-covered? % #{host}) collected)
+               "- ✅ Covered by collected domains"
+               ;; the nearest harvested root above host (gov.bd for
+               ;; bangladesh.gov.bd), else its registrable domain for the message
+               (if-let [harvested (some #(when (fs/exists? (harvest-file country-dir %)) %)
+                                        (butlast (host-suffixes host)))]
+                 (str "- ⚠️ Exact hostname not collected, but `" harvested "` is harvested (to be probed)")
+                 (str "- ⚠️ ABSENT -- neither `" host "` covered nor `"
+                      (harvest-file country-dir (or (parent-domain host) host)) "` present"))))))
 
 (defn- section-cctld-anomalies [country-dir cctld collected]
-  (when cctld
-    (let [primary (str/replace cctld #"^\." "")
-          extras  (get secondary-tlds country-dir #{})
-          accept  (set (concat [primary "eu" "com" "net" "org" "int"] extras))
-          anomalies (->> collected
-                         (filter (fn [s]
-                                   (let [tld (last (str/split s #"\."))]
-                                     (not (accept tld)))))
-                         sort
-                         distinct)]
-      (when (seq anomalies)
-        (println "## ccTLD anomalies")
-        (println)
-        (println (str "Domains outside `" cctld "` (allowed: common gTLDs + `"
-                      (str/join " " extras) "`):"))
-        (println)
-        (println "```")
-        (doseq [s (take 20 anomalies)]
-          (println (str "." (last (str/split s #"\.")) " " s)))
-        (println "```")
-        (println)))))
-
-(defn- section-mixed-roots
-  "The mixed roots of the country (data/mixed-roots.csv): every label
-  directly under them waits in to_curate.csv for a level."
-  [country-dir]
-  (when-let [roots (seq (sort (get (mixed-roots) country-dir)))]
-    (println "## Mixed roots")
-    (println)
-    (println (str "These roots hold bodies of several levels: `to_curate.csv` lists every "
-                  "label directly under them until `curated.csv` gives it a level "
-                  "(`local` for a lower tier); a suggested level is to be checked."))
-    (println)
-    (doseq [[root {:keys [mixed-with]}] roots]
-      (println (str "- `" root "`: " mixed-with)))
-    (println)))
+  (let [extras    (get secondary-tlds country-dir #{})
+        tld       #(last (str/split % #"\."))
+        accept    (into (conj extras (str/replace cctld #"^\." "")) ["eu" "com" "net" "org" "int"])
+        anomalies (sort (distinct (remove (comp accept tld) collected)))]
+    (when (seq anomalies)
+      (section "ccTLD anomalies"
+               (str "Domains outside `" cctld "` (allowed: common gTLDs + `" (str/join " " extras) "`):\n")
+               "```"
+               (str/join "\n" (for [s (take 20 anomalies)] (str "." (tld s) " " s)))
+               "```"))))
 
 (defn summary-country!
   "Write countries/<c>/summary.md: metadata, registries, mixed roots,
-  UN/DESA portal coverage, Factbook institutions, ccTLD anomalies. The candidates stay in
-  proposed.csv, which would only be repeated here."
-  [country-dir collected-by-country un-status-by-country]
+  UN/DESA portal coverage, Factbook institutions, ccTLD anomalies. The
+  candidates stay in proposed.csv, which would only be repeated here."
+  [country-dir collected]
   (let [out        (str "countries/" country-dir "/summary.md")
-        field      (fn [source col] (let [v (table-field source country-dir col)]
-                                      (when-not (str/blank? v) v)))
-        ctx {:un-st          (get un-status-by-country country-dir)
-             :cctld          (field "iana" "cctld")
-             :manager        (field "iana" "manager")
-             :un-rank        (field "un_desa" "egdi_rank")
-             :fb-govtype     (field "cia_factbook" "government_type")
-             :fb-capital     (field "cia_factbook" "capital")
-             :fb-courts      (field "cia_factbook" "judicial_highest_courts")
-             :fb-chief       (field "cia_factbook" "chief_of_state")
-             :fb-head        (field "cia_factbook" "head_of_government")}
-        collected   (get collected-by-country country-dir [])
-        un-portal   (field "un_desa" "national_portal")
-        cctld       (:cctld ctx)]
+        field      #(not-empty (table-field %1 country-dir %2))
+        line       (fn [label v] (when v (str "- " label ": " v)))
+        cctld      (field "iana" "cctld")
+        un-portal  (field "un_desa" "national_portal")
+        chief      (field "cia_factbook" "chief_of_state")
+        courts     (field "cia_factbook" "judicial_highest_courts")
+        registries (registries country-dir)
+        mixed      (sort (get (mixed-roots) country-dir))]
     (spit out
           (with-out-str
-            (println (str "# " country-dir " -- summary"))
-            (println)
-            (section-overview (assoc ctx :n-collected (count collected)))
-            (section-registries country-dir)
-            (section-mixed-roots country-dir)
-            (section-un-portal country-dir un-portal collected)
-            (section-factbook ctx)
-            (section-cctld-anomalies country-dir cctld collected)))
+            (println (str "# " country-dir " -- summary\n"))
+            (section "Overview"
+                     (line "UN status"
+                           (get {"member"   "**Member State**"
+                                 "observer" "**Observer State** (include as observer, not as member)"
+                                 "non_un"   "**Not recognised by the UN** (exclude from UN-facing report)"}
+                                (government-field country-dir "un_status")))
+                     (when cctld
+                       (line "ccTLD" (str "`" cctld "` (manager: " (or (field "iana" "manager") "?") ")")))
+                     (line "UN/DESA EGDI" (field "un_desa" "egdi_rank"))
+                     (line "Government type" (field "cia_factbook" "government_type"))
+                     (line "Capital" (field "cia_factbook" "capital"))
+                     (line "Hosts collected" (count collected)))
+            (when (seq registries)
+              (section "Authoritative registries"
+                       "Their domains are confirmed as they are, without curation:\n"
+                       (str/join "\n" (for [r registries] (str "- `" r "`: `" (registered-file country-dir r) "`")))))
+            (when (seq mixed)
+              (section "Mixed roots"
+                       (str "These roots hold bodies of several levels: `to_curate.csv` lists every "
+                            "label directly under them until `curated.csv` gives it a level "
+                            "(`local` for a lower tier); a suggested level is to be checked.\n")
+                       (str/join "\n" (for [[root {:keys [mixed-with]}] mixed] (str "- `" root "`: " mixed-with)))))
+            (when un-portal (section-un-portal country-dir un-portal collected))
+            (when (or courts chief)
+              (section "Institutions named by CIA Factbook"
+                       (line "Chief of state" chief)
+                       (line "Head of government" (field "cia_factbook" "head_of_government"))
+                       (line "Highest courts" courts)
+                       "\n(institution names usable as seeds for further research)"))
+            (when cctld (section-cctld-anomalies country-dir cctld collected))))
     (println (str "=== " country-dir " -> " out))))
 
 (defn cmd-summary [args]
-  (let [cache (or (read-collected-cache) {})
-        un-status (build-un-status-map)]
-    (iter-countries #(summary-country! % cache un-status) args)))
+  (let [collected (group-by #(nth % 2) (rest (read-csv-raw public-sector-file)))]
+    (iter-countries #(summary-country! % (map first (collected %))) args)))
 
 ;; ===========================================================================
 ;;  build -- domains (match policy table over the central+ scope)
 ;; ===========================================================================
 ;; Reads the decision files only (confirmed-rows).
 
-(defn- covered-by?
-  "True when entry [d2 excl2 apex?] already covers d: d sits under a
-  non-apex d2 through a label d2 does not exclude."
-  [d [d2 excl2 apex?]]
-  (and (not apex?)
-       (not= d d2)
-       (str/ends-with? d (str "." d2))
-       (let [prefix (subs d 0 (- (count d) (inc (count d2))))
-             label  (last (str/split prefix #"\."))]
-         (not (contains? (set excl2) label)))))
+(defn- label-under
+  "The label of d directly under root: sp for detran.sp.gov.br under gov.br."
+  [d root]
+  (last (str/split (subs d 0 (- (count d) (count root) 1)) #"\.")))
 
 (defn- prune-covered
-  "Drop [domain excl apex?] entries the nearest entry above already
-  covers (covered-by?), apexes aside: the longest match decides, so an
-  exact row under a subtree takes its own subtree out, and an entry
-  under it (detran.sp.gov.br under sp.gov.br) brings its own back in."
+  "Drop the [domain excl apex?] entries, apexes aside, that the nearest
+  entry above covers: it is no apex and does not exclude their label.
+  The longest match decides, so an exact row under a subtree takes its
+  own subtree out, and an entry under it (detran.sp.gov.br under
+  sp.gov.br) brings its own back in."
   [entries]
-  (let [by-domain (into {} (map (juxt first identity) entries))]
-    (filter (fn [[d _ apex?]]
-              (or apex?
-                  (let [up (some by-domain (rest (host-suffixes d)))]
-                    (not (and up (covered-by? d up))))))
+  (let [by-domain (into {} (map (juxt first identity)) entries)]
+    (remove (fn [[d _ apex?]]
+              (when-let [[up excl up-apex?] (some by-domain (rest (host-suffixes d)))]
+                (not (or apex? up-apex? (contains? excl (label-under d up))))))
             entries)))
-
-(defn- central-plus-rows
-  "[domain country level] of every confirmed central and central-1
-  domain of a UN member or observer, sorted."
-  []
-  (let [un-by-country (build-un-status-map)]
-    (->> (for [[c d level] (confirmed-rows)
-               :when (and (contains? harvest-levels level)
-                          (not= (get un-by-country c "member") "non_un"))]
-           [d c level])
-         (sort-by (juxt first #(nth % 2))))))
 
 (defn- policy-rows
   "The [domain kind country] rows of the policy table, sorted: rows are
-  the [domain country level] of central-plus-rows, excl the labels
-  local-labels keeps out of each [country root], apexes the #{[country
-  domain]} confirmed without their subdomains (a level ending in !). subtree (the domain and below)
-  unless the domain is an apex (exact, the domain alone), exclude for a
-  local or excluded label directly under a central root; the longest
-  match decides, a domain a subtree covers is dropped. A domain of
-  several countries goes to the one confirming it highest (rows are
-  sorted central first, then ASCII order). Pure."
+  the confirmed [domain country level] in scope, central first, excl the
+  labels local-labels keeps out of each [country root], apexes the
+  #{[country domain]} confirmed without their subdomains (a level ending
+  in !). subtree (the domain and below) unless the domain is an apex
+  (exact, the domain alone), exclude for a local or excluded label
+  directly under a central root; a domain a subtree covers is dropped. A
+  domain of several countries goes to the one confirming it highest,
+  with the union of their exclusions, an apex if it is one in any. Pure."
   [rows excl apexes]
-  (let [;; Same-domain rows across countries keep the union of
-        ;; exclusions; a domain that is an apex in any country stays
-        ;; an apex.
-        entries (->> rows
-                     (reduce (fn [m [d c]]
-                               (update m d
-                                       (fn [[es ap]]
-                                         ;; labels to keep out of the root's
-                                         ;; subtree: local and excluded ones
-                                         ;; (exclude rows)
-                                         [(into (or es #{}) (get excl [c d]))
-                                          (or ap (contains? apexes [c d]))])))
-                             {})
-                     (map (fn [[d [es ap]]] [d es ap]))
-                     prune-covered)
-        country-of (into {} (map (fn [[d c]] [d c]) (reverse rows)))
-        apex-domains (set (for [[d _ apex?] entries :when apex?] d))]
-    ;; One row per entry, plus one per excluded label under it; an
-    ;; exact row already keeps its own subtree out, so it needs no
-    ;; exclude twin.
-    (->> (for [[d excl apex?] entries
-               :let [c (country-of d)]
-               [dom kind] (cons [d (if apex? "exact" "subtree")]
-                                (for [l excl
-                                      :let [ld (str l "." d)]
-                                      :when (not (apex-domains ld))]
-                                  [ld "exclude"]))]
-           [dom kind c])
-         (sort-by (juxt first second)))))
+  (let [entries (prune-covered
+                 (for [[d same] (group-by first rows)
+                       :let [keys (for [[_ c] same] [c d])]]
+                   [d (into #{} (mapcat excl) keys) (some? (some apexes keys)) (second (first same))]))
+        exact   (set (for [[d _ apex?] entries :when apex?] d))]
+    (sort-by (juxt first second)
+             (concat (for [[d _ apex? c] entries] [d (if apex? "exact" "subtree") c])
+                     ;; an exact row already keeps its own subtree out
+                     (for [[d labels _ c] entries
+                           ld (map #(str % "." d) labels)
+                           :when (not (exact ld))]
+                       [ld "exclude" c])))))
 
 (defn cmd-domains
   "Write data/public-sector-domains-central+-policy.csv
-  (domain,kind,country): the policy table (policy-rows) of the
-  confirmed central and central-1 domains, those without their
-  subdomains (a level ending in !) as apexes and their local and excluded
-  labels as exclusions."
+  (domain,kind,country): the policy-rows of the confirmed central and
+  central-1 domains of the UN members and observers."
   [_]
-  (let [rows   (central-plus-rows)
-        apexes (set (for [[c d level _ subtree?] (confirmed-rows)
-                          :when (and (harvest-levels level) (not subtree?))]
-                      [c d]))
-        policy (policy-rows rows (local-labels) apexes)]
+  (let [scope  (for [[_ _ level :as row] (confirmed-rows)
+                     :when (and (harvest-levels level) (un-entity? (first row)))]
+                 row)
+        apexes (set (for [[c d _ _ subtree?] scope :when (not subtree?)] [c d]))
+        rows   (sort-by (juxt first #(nth % 2)) (for [[c d level] scope] [d c level]))
+        policy (policy-rows rows (local-labels) apexes)
+        counts (frequencies (map #(nth % 2) rows))]
     (write-csv-file policy-file ["domain" "kind" "country"] policy)
     (println (str "Wrote " policy-file " (" (count policy) " rows: "
-                  (count (filter #(= "central" (nth % 2)) rows)) " central + "
-                  (count (filter #(= "central-1" (nth % 2)) rows)) " central-1 domains in scope)"))))
+                  (get counts "central" 0) " central + "
+                  (get counts "central-1" 0) " central-1 domains in scope)"))))
 
 ;; ===========================================================================
 ;;  check -- the decision files compile
@@ -1337,9 +947,10 @@
   with no harvest file on it or above it.
   Pure."
   [curated excluded confirmed registered harvested? mixed]
-  (let [level-of   (into {} (for [[d level] confirmed] [d level]))
-        source-of  (into {} (for [[d _ source] confirmed] [d source]))
-        subtree-of (into {} (for [[d _ _ subtree?] confirmed] [d subtree?]))]
+  (let [by-domain  (into {} (map (juxt first identity)) confirmed)
+        level-of   #(get-in by-domain [% 1])
+        source-of  #(get-in by-domain [% 2])
+        subtree-of #(get-in by-domain [% 3])]
     (concat
      (for [[d cell] curated
            :let [[r rcell] (get registered d)]
@@ -1351,7 +962,7 @@
      ;; of a label of a mixed root
      (for [[d cell] curated
            :let [[level subtree?] (parse-level cell)
-                 root (some #(when (level-of %) %) (rest (host-suffixes d)))]
+                 root (some #(when (by-domain %) %) (rest (host-suffixes d)))]
            :when (and subtree? root (subtree-of root) (= level (level-of root))
                       (not (harvested? d))
                       (not (and (mixed root) (= (second (host-suffixes d)) root))))]
@@ -1365,7 +976,7 @@
            :let [root (some #(when (contains? harvest-levels (level-of %)) %)
                             (rest (host-suffixes d)))]
            :when (and root (= "central" (level-of root)) (subtree-of root)
-                      (str/includes? (subs d 0 (- (count d) (count root) 1)) "."))]
+                      (not= d (str (label-under d root) "." root)))]
        [:warn (str d " sits more than one label under " root
                    " -- no exclude row in the policy table")])
      ;; the labels of a mixed root come from the harvest file of the
@@ -1410,28 +1021,17 @@
 
 (defn cmd-check
   "Compile the decision files of the given countries (all by default),
-  reporting every problem at once with its fix (country-problems). ERR
-  and exit 1: a first cell that is no hostname, a blank or unknown
-  level, two levels for a domain, a domain both curated and excluded.
-  WARN: a duplicate row, an excluded row without a reason, a curated
-  row a registry already lists or a confirmed domain of the same level
-  covers (unless harvested on its own or directly under a mixed root),
-  a local or excluded domain more than one label under a central root,
-  a mixed root not confirmed central, central! or central-1!, or with
-  no harvest file on it or above it (coverage-problems)."
+  reporting every problem at once with its fix (row-problems,
+  coverage-problems): exit 1 on an ERR, not on a WARN."
   [args]
   (if-let [countries (scoped-countries args)]
-    (let [report! (fn [c]
-                    (let [problems (country-problems c)]
-                      (doseq [[severity msg] problems]
-                        (err (if (= :err severity) "ERR: " "WARN: ") c ": " msg))
-                      (not-any? #(= :err (first %)) problems)))
-          failed  (count (remove true? (doall (map report! countries))))]
-      (if (pos? failed)
+    (let [problems (for [c countries, [severity msg] (country-problems c)] [severity c msg])]
+      (doseq [[severity c msg] problems]
+        (err (if (= :err severity) "ERR: " "WARN: ") c ": " msg))
+      (if (some #(= :err (first %)) problems)
         1
-        (do (println (str "Decision files of " (count countries)
-                          (if (= 1 (count countries)) " country" " countries") " compile"))
-            0)))
+        (println (str "Decision files of " (count countries)
+                      (if (next countries) " countries" " country") " compile"))))
     1))
 
 ;; ===========================================================================
@@ -1521,24 +1121,20 @@
    "indegree"    indegree/cmd-indegree})
 
 (defn usage []
-  (println "Usage: bb scripts/pipeline.clj <command> [args…]")
-  (println)
-  (println "Phases (each chains the targeted commands below it):")
-  (println "  collect | enrich | build | report | all")
-  (println)
-  (println "Targeted commands:")
-  (println "  collect: fetch | retry | normalize | probe | mx | probe-roots")
-  (println "  enrich:  build-qid | build-gec | build-un-ids | subdivisions")
-  (println "           wikidata | academia | ror | sopc | iana | cia | un-desa")
-  (println "  build:   aggregate | domains")
-  (println "  report:  propose | todo | summary")
-  (println "  other:   probe-proposed | wayback | check | govuk | indegree")
-  (println)
-  (println "Directory harvesting moved to scripts/detect-from-directories.clj (bb directories)")
-  (println)
-  (println "Forge/catalog detection moved to swh-sopc-data-sources (bb forges)")
-  (println)
-  (println "Environment variables: FORCE=1, MAX_AGE=days, PARALLEL=N, TIMEOUT=Ns"))
+  (println "Usage: bb pipeline <command> [args…] (see scripts/README.org)
+
+Phases (each chains the targeted commands below it):
+  collect | enrich | build | report | all
+
+Targeted commands:
+  collect: fetch | retry | normalize | probe | mx | probe-roots
+  enrich:  build-qid | build-gec | build-un-ids | subdivisions
+           wikidata | academia | ror | sopc | iana | cia | un-desa
+  build:   aggregate | domains
+  report:  propose | todo | summary
+  other:   probe-proposed | wayback | check | govuk | indegree
+
+Environment variables: FORCE=1, MAX_AGE=days, PARALLEL=N, TIMEOUT=Ns"))
 
 ;; Run only as a script (bb scripts/pipeline.clj …), not when required
 ;; from another namespace or loaded in a REPL.

@@ -31,7 +31,7 @@
     (if (and (fs/exists? path) (not force?))
       path
       (when-let [url (sopc-data-url "linkgraph" file)]
-        (ensure-dir linkgraph-cache)
+        (fs/create-dirs linkgraph-cache)
         (println (str "Downloading " file "..."))
         ;; download to a .tmp then rename: an interrupted download must
         ;; not leave a truncated file that the cache would then serve
@@ -64,11 +64,8 @@
       (->> domains
            (reduce (fn [m [host cname]]
                      (if-let [dir (mapping cname)]
-                       (let [parts (str/split (str/lower-case host) #"\.")]
-                         (reduce (fn [m i]
-                                   (update m (str/join "." (subvec parts i))
-                                           (fnil conj #{}) dir))
-                                 m (range (dec (count parts)))))
+                       (reduce #(update %1 %2 (fnil conj #{}) dir)
+                               m (butlast (host-suffixes (str/lower-case host))))
                        m))
                    {})
            (keep (fn [[suf dirs]] (when (= 1 (count dirs)) [suf (first dirs)])))
@@ -77,16 +74,14 @@
 (defn- linkgraph-lookup
   "Return the country_dir of the longest suffix of domain in suffix->dir."
   [suffix->dir domain]
-  (let [parts (str/split domain #"\.")]
-    (some (fn [i] (suffix->dir (str/join "." (subvec parts i))))
-          (range (dec (count parts))))))
+  (some suffix->dir (butlast (host-suffixes domain))))
 
 (defn cmd-indegree
   "Write countries/<c>/sources/linkgraph/indegree.csv
   (hostname,indegree,indegree_tech) for the crawled countries of args,
-  all by default: editorial links and forms count in indegree,
+  (a country_dir or an ISO3 code), all by default: editorial links and forms count in indegree,
   scripts, stylesheets and media in indegree_tech. 1 on an unknown
-  country_dir (before any download) or when the crawl data is
+  country (before any download) or when the crawl data is
   unavailable."
   [args]
   (let [targets     (scoped-countries args)
@@ -94,7 +89,7 @@
         rel-path    (and suffix->dir (linkgraph-fetch! "relationships.jsonl"))]
     (if-not rel-path
       (do (when targets (err "ERR: link-graph data unavailable")) 1)
-      (let [only       (when (seq args) (set args))
+      (let [only       (set targets)
             editorial? #{"editorial_link" "form_destination"}
             acc        ;; {country_dir {target {:ed #{src...} :tech #{src...}}}}
             (with-open [r (io/reader rel-path)]
@@ -105,8 +100,7 @@
                        tgt (get row "target_domain")
                        dir (and (seq src) (seq tgt) (not= src tgt)
                                 (linkgraph-lookup suffix->dir src))]
-                   (if (and dir
-                            (or (nil? only) (contains? only dir))
+                   (if (and (only dir)
                             (= dir (linkgraph-lookup suffix->dir tgt)))
                      (let [k (if (editorial? (get row "relationship_type"))
                                :ed :tech)]

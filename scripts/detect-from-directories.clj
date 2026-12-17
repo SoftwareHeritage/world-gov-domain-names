@@ -170,31 +170,22 @@
   parameters strings, :url the fetched URL and :source its host. Pure."
   [spec url]
   (let [pairs (fn [f ps] (mapv (fn [[k re]] [(f k) (re-pattern re)]) ps))]
-    (cond-> (assoc spec :url url :source (extract-host url)
-                   :channel (kebab (:channel spec)) :format (kebab (:format spec)))
-      (:items-path spec)       (update :items-path #(mapv keyword %))
-      (:name-field spec)       (update :name-field keyword)
-      (:website-field spec)    (update :website-field keyword)
-      (:website-json-key spec) (update :website-json-key keyword)
-      (:query-params spec)     (update :query-params #(update-vals (update-keys % name) str))
-      (:host-filter spec)      (update :host-filter re-pattern)
-      (:exclude-name spec)     (update :exclude-name re-pattern)
-      (:cut-filter spec)       (update :cut-filter re-pattern)
-      (:type-filter spec)      (update :type-filter re-pattern)
-      (:col-filters spec)      (update :col-filters #(pairs str %))
-      (:item-filters spec)     (update :item-filters #(pairs keyword %))
-      (string? (:separator spec)) (update :separator first))))
-
-(defn- iso2->country-dir
-  "{ISO2 country_dir} of data/world-governments.csv and countries/."
-  []
-  (let [dirs (country-dirs)]
-    (into {} (for [row (read-csv-file "data/world-governments.csv")
-                   :let [iso3 (get row "iso3")
-                         dir  (when (seq iso3)
-                                (some #(when (str/starts-with? % (str iso3 "_")) %) dirs))]
-                   :when dir]
-               [(get row "iso2") dir]))))
+    (reduce-kv (fn [m k f] (cond-> m (some? (get m k)) (update k f)))
+               (assoc spec :url url :source (extract-host url))
+               {:channel          kebab
+                :format           kebab
+                :items-path       #(mapv keyword %)
+                :name-field       keyword
+                :website-field    keyword
+                :website-json-key keyword
+                :query-params     #(update-vals (update-keys % name) str)
+                :host-filter      re-pattern
+                :exclude-name     re-pattern
+                :cut-filter       re-pattern
+                :type-filter      re-pattern
+                :col-filters      #(pairs str %)
+                :item-filters     #(pairs keyword %)
+                :separator        first})))
 
 (defn- spec-file
   "[channel registry] of a compiled spec: the file it writes,
@@ -206,10 +197,7 @@
 (defn- entry-urls
   "The 'api:' and 'data:' URLs of a sources-yaml entry. Pure."
   [entry]
-  (for [k ["api" "data"]
-        u (let [v (get entry k)] (if (sequential? v) v [v]))
-        :when (seq (str u))]
-    u))
+  (filter #(seq (str %)) (flatten [(get entry "api") (get entry "data")])))
 
 (defn- parse-specs
   "{:specs {country_dir [spec …]} :rejected [channel …] :problems [msg …]}
@@ -272,7 +260,7 @@
           {:specs {} :rejected []})
       (let [{:keys [problems] :as parsed}
             (parse-specs (yaml/parse-string (slurp sources-yaml) :keywords false)
-                         (iso2->country-dir))]
+                         (into {} (for [[dir row] @governments] [(get row "iso2") dir])))]
         (doseq [p problems] (err "ERR: " sources-yaml ": " p))
         (dissoc parsed :problems)))))
 
@@ -382,7 +370,7 @@
         :when (every? (fn [[k re]] (re-find re (str (get it k)))) item-filters)
         web (if website-json-key
               (map #(get % website-json-key)
-                   (parse-json (get it website-field) true))
+                   (parse-json (get it website-field)))
               [(get it website-field)])
         :when (seq (str web))]
     [(str (get it name-field)) (str web)]))
@@ -392,26 +380,29 @@
   under :items-path ([] for a top-level array), fetched with the
   optional :query-params. nil on a fetch failure or an empty list."
   [{:keys [url items-path query-params] :as spec}]
-  (let [data (parse-json (http-get url (cond-> {:accept "application/json" :timeout 120}
-                                         query-params (assoc :query-params query-params)))
-                         true)]
-    (seq (json-items->rows spec (get-in data items-path)))))
+  (seq (json-items->rows spec (get-in (http-get-json url {:timeout 120 :query-params query-params})
+                                      items-path))))
+
+(defn- fetch-pages
+  "The items, (items-of answer), of the JSON pages of url from page
+  start on, until an empty page or the last one when (count-of answer)
+  tells. nil when a page could not be fetched or read: a missing page
+  must not pass for the last one."
+  [url query-params start items-of count-of]
+  (loop [page start acc []]
+    (when-let [answer (http-get-json url {:query-params (assoc query-params "page" (str page))})]
+      (let [items (items-of answer)
+            acc   (into acc items)
+            n     (count-of answer)]
+        (if (or (empty? items) (and n (>= page n)))
+          (seq acc)
+          (recur (inc page) acc))))))
 
 (defn- directory-fetch-json-pages
   "[[name website] …] of a paginated JSON API (a 'page' query parameter
-  added to :query-params), fetched until an empty page. nil when a page
-  could not be fetched or read (a missing page must not pass for the
-  last one)."
+  added to :query-params). nil when a page fails or none has an item."
   [{:keys [url items-path query-params] :as spec}]
-  (loop [page 0 acc []]
-    (let [data  (parse-json (http-get url {:accept "application/json"
-                                           :query-params (assoc query-params "page" (str page))})
-                            true)
-          items (get-in data items-path)]
-      (cond
-        (nil? data)    nil
-        (empty? items) (seq acc)
-        :else (recur (inc page) (into acc (json-items->rows spec items)))))))
+  (seq (json-items->rows spec (fetch-pages url query-params 0 #(get-in % items-path) (constantly nil)))))
 
 (defn- directory-fetch-xml
   "[[name website] …] of an XML directory dump: the :org-tag elements
@@ -439,39 +430,16 @@
   register (:url, paginated), each website read from its :content-url
   page; nil when a listing page fails or the listing is empty."
   [{:keys [url content-url]}]
-  (let [exempt
-        (loop [page 1 acc []]
-          (let [d (parse-json (http-get url {:accept "application/json"
-                                             :query-params {"page" (str page)}})
-                              true)
-                results (:results d)]
-            (cond
-              (nil? d)         nil
-              (empty? results) (seq acc)
-              :else
-              (let [acc (into acc
-                              (for [o results
-                                    :when (= "exempt"
-                                             (get-in o [:details :govuk_status]))]
-                                [(str (:title o)
-                                      (when (seq (str (:format o)))
-                                        (str " (" (:format o) ")")))
-                                 (get-in o [:details :slug])]))]
-                (if (>= page (or (:pages d) page))
-                  acc
-                  (recur (inc page) acc))))))]
-    (when exempt
-      (err (str "  " (count exempt) " exempt organisations; fetching their"
-                " external URLs (one call each)"))
+  (when-let [orgs (fetch-pages url {} 1 :results :pages)]
+    (let [exempt (filter #(= "exempt" (get-in % [:details :govuk_status])) orgs)]
+      (err "  " (count exempt) " exempt organisations; fetching their external URLs (one call each)")
       (doall
-       (for [[title slug] exempt
-             :let [url (get-in (parse-json (http-get (str content-url slug)
-                                                     {:accept "application/json"})
-                                           true)
+       (for [{:keys [title format details]} exempt
+             :let [url (get-in (http-get-json (str content-url (:slug details)))
                                [:details :organisation_govuk_status :url])
                    _ (Thread/sleep 200)]
              :when (seq (str url))]
-         [title url])))))
+         [(str title (when (seq (str format)) (str " (" format ")"))) url])))))
 
 (defn- html-text
   "The text of an HTML fragment: tags dropped, &amp; and &nbsp;
@@ -543,32 +511,19 @@
   kept when their organizationType matches :type-filter (Finnish name,
   first web page); nil when a page fails."
   [{:keys [url detail-url type-filter]}]
-  (let [ids (loop [page 1 acc []]
-              (let [d (parse-json (http-get url {:accept "application/json"
-                                                 :query-params {"page" (str page)}})
-                                  true)]
-                (cond
-                  (nil? d) nil
-                  :else (let [acc (into acc (map :id (:itemList d)))]
-                          (if (>= page (or (:pageCount d) page))
-                            (seq acc)
-                            (recur (inc page) acc))))))]
-    (when ids
-      (err (str "  " (count ids) " organisations; fetching their records (100 per call)"))
-      (let [batches (doall (for [chunk (partition-all 100 ids)
-                                 :let [_ (Thread/sleep 200)]]
-                             (parse-json (http-get (str detail-url (str/join "," chunk))
-                                                   {:accept "application/json" :timeout 90})
-                                         true)))]
-        (when (every? some? batches)
-          (for [org (apply concat batches)
-                :when (re-find type-filter (str (:organizationType org)))
-                :let [names (:organizationNames org)
-                      web   (some-> org :webPages first :url)]
-                :when (seq (str web))]
-            [(str (or (some #(when (= "fi" (:language %)) (:value %)) names)
-                      (:value (first names))))
-             web]))))))
+  (when-let [ids (seq (map :id (fetch-pages url {} 1 :itemList :pageCount)))]
+    (err "  " (count ids) " organisations; fetching their records (100 per call)")
+    (let [batches (doall (for [chunk (partition-all 100 ids)
+                               :let [_ (Thread/sleep 200)]]
+                           (http-get-json (str detail-url (str/join "," chunk)) {:timeout 90})))]
+      (when (every? some? batches)
+        (for [{names :organizationNames :as org} (apply concat batches)
+              :when (re-find type-filter (str (:organizationType org)))
+              :let [web (some-> org :webPages first :url)]
+              :when (seq (str web))]
+          [(str (or (some #(when (= "fi" (:language %)) (:value %)) names)
+                    (:value (first names))))
+           web])))))
 
 (defn- directory-fetch
   "Fetch the [name website] rows of a spec per its :format; nil on failure."
@@ -584,36 +539,40 @@
     :html-links (directory-fetch-html-links spec)))
 
 (defn- write-registry!
-  "Write hosts as central domains of sources/<registry>/registered.csv.
-  true (failed, nothing written) when hosts is empty, false otherwise."
-  [country {:keys [registry source]} rows hosts]
-  (if (empty? hosts)
-    (do (err "ERR: the " country " directory (" source ") yields no domain;"
-             " sources/" registry "/registered.csv left untouched")
-        true)
-    (let [out (registered-file country registry)]
-      (write-registered! country registry (for [h (sort (keys hosts))] [h "central"]))
-      (println (str country ": " (count hosts) " domains -> " out
-                    " (" (count rows) " orgs listed)"))
-      false)))
+  "Write hosts as central domains of sources/<registry>/registered.csv,
+  and return its path."
+  [country {:keys [registry]} hosts]
+  (write-registered! country registry (for [h (keys hosts)] [h "central"]))
+  (registered-file country registry))
 
 (defn- write-candidates!
-  "Write hosts to sources/directory/orgs.csv (hostname,mentions,evidence).
-  true (failed, nothing written) when hosts is empty, false otherwise:
-  a directory that yields nothing is a broken fetch, not an empty
-  country."
-  [country {:keys [source]} rows hosts]
-  (if (empty? hosts)
-    (do (err "ERR: the " country " directory (" source ") yields no host;"
-             " sources/directory/orgs.csv left untouched")
-        true)
-    (let [out (country-src country "directory" "orgs.csv")]
-      (write-csv-file out ["hostname" "mentions" "evidence"]
-                      (for [[h {:keys [n names]}] (sort-by key hosts)]
-                        [h (str n) (truncate (str/join " | " names) 150)]))
-      (println (str country ": " (count hosts) " hosts -> " out
-                    " (" (count rows) " orgs listed)"))
-      false)))
+  "Write hosts to sources/directory/orgs.csv (hostname,mentions,evidence,
+  cut at 150 characters), and return its path."
+  [country _ hosts]
+  (let [out (country-src country "directory" "orgs.csv")]
+    (write-csv-file out ["hostname" "mentions" "evidence"]
+                    (for [[h {:keys [n names]}] (sort-by key hosts)
+                          :let [evidence (str/join " | " names)]]
+                      [h (str n) (if (> (count evidence) 150) (str (subs evidence 0 147) "...") evidence)]))
+    out))
+
+(defn- harvest-file!
+  "Fetch the specs of a country writing one file and write their hosts
+  merged (mentions summed, names joined) with write!. A failed fetch,
+  or no host at all -- a broken fetch, not an empty country -- leaves
+  the file untouched: :fail."
+  [write! country specs]
+  (let [fetched (doall (for [{:keys [source] :as spec} specs]
+                         [spec (or (directory-fetch spec)
+                                   (err "ERR: could not fetch the " country " directory (" source ")"))]))
+        hosts   (apply merge-with (fn [a b] {:n (+ (:n a) (:n b)) :names (into (:names a) (:names b))})
+                       (for [[spec rows] fetched] (directory-hosts spec rows)))]
+    (if (or (some (comp nil? second) fetched) (empty? hosts))
+      (do (err "ERR: " country ": no complete host list from "
+               (str/join ", " (distinct (map :source specs))) "; file left untouched")
+          :fail)
+      (println (str country ": " (count hosts) " hosts -> " (write! country (first specs) hosts)
+                    " (" (reduce + (map (comp count second) fetched)) " orgs listed)")))))
 
 (defn- rejected-specs
   "The number of rejected specs of channel, those of no valid channel
@@ -623,54 +582,33 @@
                  (:rejected @directory-specs))))
 
 (defn- harvest-channel!
-  "Fetch the directories of one channel (every spec of it, or the given
-  country_dirs) and write their hosts with write!, those of the specs
-  of a country writing one file merged (mentions summed, names
-  joined): a failed fetch leaves the file untouched, rather than
-  written without that directory. 1 on a channel without specs, a
-  country outside the channel (before any fetch), a fetch failure or a
-  write! failure, and over every spec on a rejected spec of the channel
-  (after the others are fetched), 0 otherwise."
+  "harvest-file! over the files of one channel, those of args
+  (country_dirs or ISO3 codes) or all. 1 on a channel without specs, a
+  country outside the channel (before any fetch), a failed file, and
+  over every spec on a rejected spec of the channel (after the others
+  are fetched), 0 otherwise."
   [channel write! args]
   (let [specs    (channel-specs channel)
-        unknown  (remove (set (map first specs)) args)
+        targets  (when (seq args) (scoped-countries args))
+        unknown  (remove (set (map first specs)) targets)
         rejected (if (empty? args) (rejected-specs channel) 0)]
     (cond
-      (empty? specs)
-      (do (err "ERR: no " (name channel) " directory spec in " sources-yaml) 1)
+      (and (seq args) (nil? targets)) 1
 
-      (seq unknown)
-      (do (err "ERR: no " (name channel) " directory spec for: " (str/join ", " unknown))
+      (or (empty? specs) (seq unknown))
+      (do (err "ERR: no " (name channel) " directory spec"
+               (if (seq unknown) (str " for: " (str/join ", " unknown)) (str " in " sources-yaml)))
           1)
 
       :else
-      (let [merge-host (fn [a b] {:n (+ (:n a) (:n b)) :names (into (:names a) (:names b))})
-            ;; channel-specs sorts by country: a file's specs are adjacent
-            groups (->> specs
-                        (filter (fn [[country]] (or (empty? args) (some #{country} args))))
-                        (partition-by (fn [[country spec]] [country (spec-file spec)])))
-            failed (for [group groups
-                         :let [country (ffirst group)
-                               fetched (doall
-                                        (for [[_ {:keys [source] :as spec}] group
-                                              :let [rows (directory-fetch spec)]]
-                                          (do (when (nil? rows)
-                                                (err "ERR: could not fetch the " country
-                                                     " directory (" source ")"))
-                                              [spec rows])))
-                               specs (map first fetched)]
-                         :when (or (some (comp nil? second) fetched)
-                                   (write! country
-                                           (assoc (first specs) :source
-                                                  (str/join ", " (distinct (map :source specs))))
-                                           (mapcat second fetched)
-                                           (apply merge-with merge-host
-                                                  (for [[spec rows] fetched]
-                                                    (directory-hosts spec rows)))))]
-                     country)]
+      (let [files  (group-by (fn [[country spec]] [country (spec-file spec)]) specs)
+            failed (doall (for [[[country] pairs] (sort-by (comp str key) files)
+                                :when (or (nil? targets) (some #{country} targets))
+                                :when (= :fail (harvest-file! write! country (map second pairs)))]
+                            country))]
         (when (pos? rejected)
           (err "ERR: " rejected " " (name channel) " spec(s) rejected, see above"))
-        (if (or (seq (doall failed)) (pos? rejected)) 1 0)))))
+        (if (or (seq failed) (pos? rejected)) 1 0)))))
 
 (defn cmd-registry
   "Confirm the domains of the authoritative directories:
