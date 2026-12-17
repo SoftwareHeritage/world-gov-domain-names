@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 56 of 193
 - Government type: federal parliamentary democracy under a constitutional monarchy
 - Capital: Brussels
-- Hosts collected: 1703
+- Hosts collected: 3528
 
 ## UN/DESA national portal
 

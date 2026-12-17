@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 181 of 193
 - Government type: presidential republic
 - Capital: Banjul
-- Hosts collected: 183
+- Hosts collected: 188
 
 ## UN/DESA national portal
 

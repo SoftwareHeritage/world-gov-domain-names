@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 29 of 193
 - Government type: parliamentary republic
 - Capital: Riga
-- Hosts collected: 2045
+- Hosts collected: 2468
 
 ## UN/DESA national portal
 

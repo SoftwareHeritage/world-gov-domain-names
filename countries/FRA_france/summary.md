@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 34 of 193
 - Government type: semi-presidential republic
 - Capital: Paris
-- Hosts collected: 2489
+- Hosts collected: 3623
 
 ## Authoritative registries
 
@@ -19,7 +19,7 @@ Their domains are confirmed as they are, without curation:
 ## UN/DESA national portal
 
 - Declared: [http://www.gouvernement.fr](http://www.gouvernement.fr) (host `gouvernement.fr`)
-- ⚠️ ABSENT -- neither `gouvernement.fr` covered nor `countries/FRA_france/sources/harvest/gouvernement.fr.csv` present
+- ✅ Covered by collected domains
 
 ## Institutions named by CIA Factbook
 
@@ -34,10 +34,25 @@ Their domains are confirmed as they are, without curation:
 Domains outside `.fr` (allowed: common gTLDs + `pf nc corsica`):
 
 ```
+.wf ac-wf.wf
+.mq agefma.mq
+.aero bea.aero
+.center bordeaux-population-health.center
+.bzh bretagne.bzh
+.bzh brezhoneg.bzh
+.yt ccee-mayotte.yt
+.re ccee.re
+.hk cefc.com.hk
+.edu ceipi.edu
+.mq cesecem.mq
+.yt cesem.yt
+.re cnam.re
+.mq collectivitedemartinique.mq
 .fr302240 collext.sante.gouv.fr302240
+.science crest.science
+.wf culture.malo.wf
+.wf douane.wf
+.gf ecofog.gf
 .gr efa.gr
-.it efrome.it
-.info rhp1.terre.defense.gouv.fr.1rhp.info
-.info www.rhp1.terre.defense.gouv.fr.1rhp.info
 ```
 

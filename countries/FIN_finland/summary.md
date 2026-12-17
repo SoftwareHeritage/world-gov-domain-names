@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 9 of 193
 - Government type: parliamentary republic
 - Capital: Helsinki
-- Hosts collected: 1581
+- Hosts collected: 1600
 
 ## UN/DESA national portal
 

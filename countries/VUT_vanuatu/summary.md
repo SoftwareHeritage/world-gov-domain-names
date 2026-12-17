@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 129 of 193
 - Government type: parliamentary republic
 - Capital: Port-Vila (on Efate)
-- Hosts collected: 83
+- Hosts collected: 91
 
 ## UN/DESA national portal
 

@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 187 of 193
 - Government type: formerly, semi-presidential republic
 - Capital: Niamey
-- Hosts collected: 126
+- Hosts collected: 127
 
 ## UN/DESA national portal
 

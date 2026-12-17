@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 158 of 193
 - Government type: parliamentary democracy under a constitutional monarchy; a Commonwealth realm
 - Capital: Funafuti
-- Hosts collected: 60
+- Hosts collected: 61
 
 ## UN/DESA national portal
 

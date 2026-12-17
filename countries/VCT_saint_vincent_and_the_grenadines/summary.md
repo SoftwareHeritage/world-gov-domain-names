@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 117 of 193
 - Government type: parliamentary democracy under a constitutional monarchy; a Commonwealth realm
 - Capital: Kingstown
-- Hosts collected: 165
+- Hosts collected: 166
 
 ## UN/DESA national portal
 

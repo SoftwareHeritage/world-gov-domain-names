@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 32 of 193
 - Government type: parliamentary republic
 - Capital: Zagreb
-- Hosts collected: 615
+- Hosts collected: 660
 
 ## UN/DESA national portal
 

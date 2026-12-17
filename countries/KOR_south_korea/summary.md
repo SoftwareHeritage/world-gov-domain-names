@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 4 of 193
 - Government type: presidential republic
 - Capital: Seoul
-- Hosts collected: 1905
+- Hosts collected: 5609
 
 ## UN/DESA national portal
 

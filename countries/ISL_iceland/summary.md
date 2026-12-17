@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 5 of 193
 - Government type: unitary parliamentary republic
 - Capital: Reykjavik
-- Hosts collected: 46
+- Hosts collected: 54
 
 ## UN/DESA national portal
 

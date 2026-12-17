@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 55 of 193
 - Government type: parliamentary republic
 - Capital: Sofia
-- Hosts collected: 109
+- Hosts collected: 110
 
 ## UN/DESA national portal
 

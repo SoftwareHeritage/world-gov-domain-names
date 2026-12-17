@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 51 of 193
 - Government type: parliamentary republic
 - Capital: Rome
-- Hosts collected: 3129
+- Hosts collected: 3135
 
 ## UN/DESA national portal
 

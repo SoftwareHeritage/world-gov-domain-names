@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 1 of 193
 - Government type: parliamentary constitutional monarchy
 - Capital: Copenhagen
-- Hosts collected: 349
+- Hosts collected: 376
 
 ## UN/DESA national portal
 

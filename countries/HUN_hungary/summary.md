@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 59 of 193
 - Government type: parliamentary republic
 - Capital: Budapest
-- Hosts collected: 156
+- Hosts collected: 158
 
 ## UN/DESA national portal
 

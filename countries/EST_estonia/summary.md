@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 2 of 193
 - Government type: parliamentary republic
 - Capital: Tallinn
-- Hosts collected: 1082
+- Hosts collected: 1137
 
 ## UN/DESA national portal
 

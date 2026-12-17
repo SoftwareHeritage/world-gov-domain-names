@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 21 of 193
 - Government type: semi-presidential republic
 - Capital: Vilnius
-- Hosts collected: 164
+- Hosts collected: 167
 
 ## UN/DESA national portal
 

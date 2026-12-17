@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 155 of 193
 - Government type: presidential republic
 - Capital: Yaounde
-- Hosts collected: 133
+- Hosts collected: 135
 
 ## UN/DESA national portal
 

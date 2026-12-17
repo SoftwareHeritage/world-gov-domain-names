@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 167 of 193
 - Government type: federal republic in free association with the US
 - Capital: Palikir
-- Hosts collected: 152
+- Hosts collected: 153
 
 ## UN/DESA national portal
 

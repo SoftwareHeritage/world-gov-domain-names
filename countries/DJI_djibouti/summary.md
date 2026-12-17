@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 174 of 193
 - Government type: presidential republic
 - Capital: Djibouti
-- Hosts collected: 64
+- Hosts collected: 65
 
 ## UN/DESA national portal
 

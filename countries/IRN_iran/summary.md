@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 101 of 193
 - Government type: theocratic republic
 - Capital: Tehran
-- Hosts collected: 297
+- Hosts collected: 304
 
 ## UN/DESA national portal
 

@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 45 of 193
 - Government type: constitutional monarchy
 - Capital: Luxembourg
-- Hosts collected: 390
+- Hosts collected: 400
 
 ## UN/DESA national portal
 

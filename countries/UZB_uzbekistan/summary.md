@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 63 of 193
 - Government type: presidential republic; highly authoritarian
 - Capital: Tashkent (Toshkent)
-- Hosts collected: 293
+- Hosts collected: 294
 
 ## UN/DESA national portal
 

@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 12 of 193
 - Government type: federal parliamentary republic
 - Capital: Berlin
-- Hosts collected: 2530
+- Hosts collected: 2534
 
 ## UN/DESA national portal
 

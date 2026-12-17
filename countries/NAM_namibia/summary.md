@@ -7,7 +7,7 @@
 - UN/DESA EGDI: Rank 114 of 193
 - Government type: presidential republic
 - Capital: Windhoek
-- Hosts collected: 472
+- Hosts collected: 473
 
 ## UN/DESA national portal
 
